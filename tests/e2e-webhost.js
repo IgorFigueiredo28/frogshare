@@ -227,6 +227,19 @@ app.whenReady().then(async () => {
     let all = true;
     for (const w of crowd) all = all && await js(w, watching);
     check('quem não alcança o servidor de mídia continua vendo direto', all);
+    // A restarted server doesn't know the media server session the page announces again and answers
+    // 'sfu-refused' (played out here): the page drops it and offers a direct link at once to whoever has none
+    const refusedWeb = await js(big, `(async () => {
+      const [id, pc] = [...webHost.pcs][0];
+      pc.close(); webHost.pcs.delete(id);
+      webHost.socket.listeners('sfu-refused').forEach(f => f({ sessionId: webHost.sfu.sessionId }));
+      const t0 = Date.now();
+      while (Date.now() - t0 < 1500 && !webHost.pcs.has(id)) await new Promise(r => setTimeout(r, 100));
+      const offered = webHost.pcs.has(id);
+      while (Date.now() - t0 < 12000 && webHost.pcs.get(id)?.connectionState !== 'connected') await new Promise(r => setTimeout(r, 200));
+      return { offered, connected: webHost.pcs.get(id)?.connectionState === 'connected', stopped: !webHost.sfu.active, cooldown: webHost.sfu.cooldownUntil > Date.now() };
+    })()`);
+    check('sessão do servidor de mídia recusada: a página volta ao direto na hora', refusedWeb.offered && refusedWeb.connected && refusedWeb.stopped && refusedWeb.cooldown, JSON.stringify(refusedWeb));
     for (const w of [big, ...crowd]) w.destroy();
 
     // ======== Joining a friend's group from the browser ========

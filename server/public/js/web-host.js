@@ -22,6 +22,21 @@
   const CAM_KEY = 'fs-web-cam';
   const KICK_TIME_KEY = 'fs-kick-minutes';
   const ROOM_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  const randomKey = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'[b & 63]).join('');
+  // A key for this tab alone, sent when joining and with the calls that use the relay or the media server:
+  // the server lets only people in a room use those, and knows who asks by it
+  const clientKey = randomKey(32);
+  // The key the room page keeps in this browser (room.js): streaming in a friend's group goes by it too, so
+  // someone the owner removed, or who never watched a locked room, can't come in this way instead
+  const VIEWER_ID_KEY = 'fs-viewer-key';
+  function viewerKey() {
+    let key = storage.get(VIEWER_ID_KEY) || '';
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(key)) {
+      key = randomKey(18);
+      storage.set(VIEWER_ID_KEY, key);
+    }
+    return key;
+  }
 
   let roomId = null, hostKey = null;
   function reportError(message, context) {
@@ -156,16 +171,24 @@
   const pending = new Map();  // viewerId -> token of the offer being prepared (a 'viewer-left' cancels it)
   const low = new Set();      // viewers who asked for "Economizar dados"
   const watchOff = new Set(); // group rooms: viewers watching someone else (they get our sound, not our picture)
-  let seq = 0, iceConfig = null, roomViewerCount = 0;
+  let seq = 0, roomViewerCount = 0;
 
-  async function getIce() {
-    if (iceConfig) return iceConfig;
-    try {
-      iceConfig = { iceServers: (await (await fetch('/api/ice-servers')).json()).iceServers };
-    } catch {
-      iceConfig = { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] };
-    }
-    return iceConfig;
+  // The relay (TURN) comes only to someone in a room, and its credentials expire: an answer with it is kept
+  // for an hour, one without it for a few seconds (asked before joining, or while the relay was off)
+  const ice = { config: null, at: 0, turn: false, pending: null };
+  function getIce() {
+    if (ice.config && Date.now() - ice.at < (ice.turn ? 3600000 : 20000)) return Promise.resolve(ice.config);
+    ice.pending = ice.pending || (async () => {
+      try {
+        const data = await (await fetch('/api/ice-servers', { headers: { 'X-Client-Key': clientKey } })).json();
+        Object.assign(ice, { config: { iceServers: data.iceServers }, turn: !!data.hasTurn });
+      } catch {
+        Object.assign(ice, { config: { iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] }, turn: false });
+      }
+      ice.at = Date.now();
+      return ice.config;
+    })().finally(() => { ice.pending = null; });
+    return ice.pending;
   }
 
   // ======== The picture's path (Chrome, Edge) ========
@@ -334,6 +357,9 @@
     }).join('\r\n');
   }
 
+  // A viewer's page answers in well under a second; candidates before the answer are a handful
+  const UNANSWERED_MS = 30000;
+  const MAX_PENDING_ICE = 64;
   async function offer(viewerId) {
     const old = pcs.get(viewerId);
     if (old) old.close();
@@ -359,6 +385,10 @@
       if (pcs.get(viewerId) === pc) pcs.delete(viewerId);
       if (pc.connectionState === 'failed') pc.close();
     };
+    // An offer nobody answers doesn't wait (and keep what came with it) until that viewer leaves
+    setTimeout(() => {
+      if (pcs.get(viewerId) === pc && !pc.remoteDescription) { pc.close(); pcs.delete(viewerId); }
+    }, UNANSWERED_MS);
     try {
       await applySender(pc, viewerId);
       await pc.setLocalDescription(await pc.createOffer());
@@ -392,7 +422,7 @@
     stopSfu();
   }
   async function sfuFetch(method, path, body) {
-    const res = await fetch(`/api/sfu${path}`, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ roomId, ...body }) });
+    const res = await fetch(`/api/sfu${path}`, { method, headers: { 'Content-Type': 'application/json', 'X-Client-Key': clientKey }, body: JSON.stringify({ roomId, ...body }) });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.errorCode) throw new Error(data.errorDescription || data.errorCode || `SFU HTTP ${res.status}`);
     return data;
@@ -572,16 +602,17 @@
   function joinRoom() {
     if (groupRoom) {
       // In a group there's a place only while streaming: stopping gives it back (see stop)
-      if (live) socket.emit('join-room', { roomId, asHost: true, coHost: true, appVersion: 'web', name: displayName() });
+      if (live) socket.emit('join-room', { roomId, asHost: true, coHost: true, appVersion: 'web', name: displayName(), viewerKey: viewerKey(), clientKey });
     } else {
-      socket.emit('join-room', { roomId, asHost: true, hostKey, appVersion: 'web', name: displayName() });
+      socket.emit('join-room', { roomId, asHost: true, hostKey, appVersion: 'web', name: displayName(), clientKey });
       // A restarted server forgets the room: bring the group and the lock back with it
       if (group.enabled) socket.emit('group-mode', { enabled: true });
       if (locked) socket.emit('lock-room', { locked: true });
       if (!live) socket.emit('host-pause');
     }
     if (!live) return;
-    // The server forgets the media server session when the socket drops
+    // The server forgets the media server session when the socket drops. A restarted server doesn't know
+    // the session at all and answers 'sfu-refused' (see there).
     if (sfu.active) socket.emit('sfu-start', { sessionId: sfu.sessionId, tracks: sfu.tracks, main: sfu.main });
     sendGame();
   }
@@ -640,9 +671,10 @@
       if (pc) pc.close();
       pcs.delete(viewerId);
     });
+    // Only for the offer in flight: the viewer's page always says which one (sid)
     socket.on('answer', async ({ from, answer, sid } = {}) => {
       const pc = pcs.get(from);
-      if (!pc || pc.signalingState !== 'have-local-offer' || (sid !== undefined && sid !== pc.sid)) return;
+      if (!pc || pc.signalingState !== 'have-local-offer' || sid !== pc.sid || typeof answer?.sdp !== 'string') return;
       try {
         await pc.setRemoteDescription({ type: answer.type, sdp: tuneAnswer(answer.sdp) });
         for (const c of pc.pendingIce.splice(0)) pc.addIceCandidate(c).catch(() => {});
@@ -652,9 +684,19 @@
     });
     socket.on('ice-candidate', ({ from, candidate, sid } = {}) => {
       const pc = pcs.get(from);
-      if (!pc || (sid !== undefined && sid !== pc.sid)) return;
+      if (!pc || sid !== pc.sid) return;
       if (pc.remoteDescription) pc.addIceCandidate(candidate).catch(() => {});
-      else pc.pendingIce.push(candidate);
+      else if (pc.pendingIce.length < MAX_PENDING_ICE) pc.pendingIce.push(candidate);
+    });
+    // A restarted server doesn't know the media server session this tab announced again: viewers can't be
+    // pointed at it, so everyone gets a direct link and the media server comes back later with a new session
+    socket.on('sfu-refused', ({ sessionId } = {}) => {
+      if (!sfu.active || sessionId !== sfu.sessionId) return;
+      reportError('SFU session refused by the server', { viewers: roomViewerCount });
+      sfu.cooldownUntil = Date.now() + 60000;
+      stopSfu(false);
+      if (!live || !stream) return;
+      for (const v of viewerList) if (v?.id && !pcs.has(v.id)) offer(v.id);
     });
     socket.on('viewer-quality', ({ viewerId, low: isLow } = {}) => {
       if (!viewerId) return;
@@ -1468,7 +1510,7 @@
   window.webHost = {
     sfu, pcs, pipeInfo, quality, privacy, low, watchOff,
     autoFps, effFps, updateAutoFps, sfuDecodeFails: sfu.decodeFails,
-    get pipe() { return pipe; }, get live() { return live; }, get samples() { return lastSamples; }, statsTick,
+    get pipe() { return pipe; }, get live() { return live; }, get samples() { return lastSamples; }, get socket() { return socket; }, statsTick,
     set loadPipe(v) { loadPipe = v; }
   };
 

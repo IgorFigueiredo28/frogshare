@@ -27,7 +27,10 @@ if (!/^[A-Za-z0-9_-]{8,64}$/.test(viewerKey)) {
   viewerKey = randomKey();
   storage.set(VIEWER_ID_KEY, viewerKey);
 }
-const joinPayload = () => ({ roomId, asHost: false, name: viewerName, viewerKey });
+// A key for this page alone, sent when joining and with the calls that use the relay or the media server:
+// the server lets only people in a room use those, and knows who asks by it
+const clientKey = randomKey() + randomKey();
+const joinPayload = () => ({ roomId, asHost: false, name: viewerName, viewerKey, clientKey });
 
 function setViewerName(name) {
   const clean = String(name || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 24);
@@ -81,20 +84,26 @@ const videoArea = document.getElementById('video-area');
 const FALLBACK_ICE = {
   iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }]
 };
-let iceCache = { config: null, fetchedAt: 0 };
+let iceCache = { config: null, fetchedAt: 0, turn: false };
+let icePending = null;
 
-async function getIceConfig() {
-  if (iceCache.config && Date.now() - iceCache.fetchedAt < 3600000) return iceCache.config;
-  try {
-    const res = await fetch('/api/ice-servers');
-    const data = await res.json();
-    iceCache = { config: { iceServers: data.iceServers }, fetchedAt: Date.now() };
-    return iceCache.config;
-  } catch {
-    return FALLBACK_ICE;
-  }
+// The relay (TURN) comes only once we're in the room, so an answer without it is kept for a few seconds
+// and an answer with it for an hour. Asked again after joining (see 'room-update').
+function getIceConfig() {
+  const maxAge = iceCache.turn ? 3600000 : 20000;
+  if (iceCache.config && Date.now() - iceCache.fetchedAt < maxAge) return Promise.resolve(iceCache.config);
+  icePending = icePending || (async () => {
+    try {
+      const res = await fetch('/api/ice-servers', { headers: { 'X-Client-Key': clientKey } });
+      const data = await res.json();
+      iceCache = { config: { iceServers: data.iceServers }, fetchedAt: Date.now(), turn: !!data.hasTurn };
+      return iceCache.config;
+    } catch {
+      return FALLBACK_ICE;
+    }
+  })().finally(() => { icePending = null; });
+  return icePending;
 }
-getIceConfig();
 
 async function iceDiagnostics(peer) {
   const out = { local: [], remote: [], pairs: [] };
@@ -196,7 +205,9 @@ document.getElementById('room-retry').addEventListener('submit', (e) => {
 });
 
 // Join room as viewer (re-joins automatically on reconnection)
+let icePrimed = false;
 socket.on('connect', async () => {
+  icePrimed = false;
   if (!roomConfirmed) {
     statusText.textContent = 'Procurando a sala…';
     let found = false;
@@ -276,6 +287,9 @@ function channelFor(hostId) {
 }
 
 const infoFor = (hostId) => hostsInfo.find(h => h.id === hostId) || null;
+// Media and signaling count only from someone the room lists as streaming right now (a co-host the owner
+// removed is out of that list at once). The server sends the list before anything from a new streamer.
+const streamsHere = (hostId) => typeof hostId === 'string' && hostsInfo.some(h => h.id === hostId);
 
 function closeChannelPc(ch) {
   if (ch.pc) { try { ch.pc.close(); } catch {} }
@@ -553,6 +567,8 @@ let roomLocked = false;
 socket.on('room-update', ({ hasHost, viewerCount: count, hostOutdated, group, hosts, viewerNames: names, locked }) => {
   // Only members get room updates: getting one means we're in (a locked room let us back)
   if (blockedState === 'locked') { blockedState = null; clearTimeout(lockedRetry); }
+  // In the room now: the relay is ready before the first offer needs it
+  if (!icePrimed) { icePrimed = true; getIceConfig(); }
   viewerCount.textContent = `${count} assistindo`;
   hostsInfo = Array.isArray(hosts) ? hosts : [];
   groupOpen = !!group;
@@ -618,7 +634,7 @@ function rememberRoom() {
 }
 
 socket.on('host-joined', ({ hostId } = {}) => {
-  if (!hostId) return;
+  if (!streamsHere(hostId)) return;
   const ch = channelFor(hostId);
   ch.paused = false;
   setChannelStatus(ch, 'Host conectado, abrindo a tela…');
@@ -657,7 +673,7 @@ socket.on('host-paused', ({ hostId } = {}) => {
 async function sfuFetch(method, path, body) {
   const res = await fetch(`/api/sfu${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Client-Key': clientKey },
     body: JSON.stringify({ roomId, ...body })
   });
   const data = await res.json().catch(() => ({}));
@@ -681,7 +697,7 @@ function waitConnected(peer, timeoutMs) {
 }
 
 socket.on('sfu-start', ({ hostId, sessionId, tracks, main } = {}) => {
-  if (!hostId || !Array.isArray(tracks)) return;
+  if (!streamsHere(hostId) || !Array.isArray(tracks)) return;
   const ch = channelFor(hostId);
   // main: the streamer sends H264 "Main" through it (apps up to 1.8.0 don't say, and mostly do)
   ch.sfuInfo = { sessionId, tracks, main: main !== false };
@@ -866,6 +882,7 @@ socket.on('sfu-stop', ({ hostId } = {}) => {
 });
 
 socket.on('offer', async ({ from, offer, sid }) => {
+  if (!streamsHere(from)) return;
   const ch = channelFor(from);
   if (ch.pc) {
     try { ch.pc.close(); } catch {}
@@ -937,6 +954,7 @@ socket.on('offer', async ({ from, offer, sid }) => {
 });
 
 socket.on('ice-candidate', ({ from, candidate, sid }) => {
+  if (!streamsHere(from)) return;
   const ch = channelFor(from);
   if (!ch.pc) {
     if (ch.earlyIce.length < 100) ch.earlyIce.push({ sid, candidate });

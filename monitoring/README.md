@@ -15,6 +15,9 @@ contagens) a cada 5 minutos enquanto está acordado.
 2. Cole o conteúdo de [`supabase.sql`](supabase.sql).
 3. Troque `TROQUE_ESTA_SENHA` por uma senha longa sua. Ela não fica em nenhum arquivo, só no banco e no Grafana.
 4. Clique em **Run**. Pode rodar de novo quando o arquivo mudar.
+5. Numa query nova, cole e rode também [`security-fixes.sql`](security-fixes.sql): são as correções da auditoria de
+   segurança de dezembro de 2026 (números gigantes de um relatório anônimo derrubavam gráficos e um alerta, e
+   o painel público mostrava qualquer texto como motivo de travamento). Não pede senha e pode rodar de novo.
 
 ## 2. Supabase: o endereço para o Grafana
 

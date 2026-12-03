@@ -72,6 +72,10 @@ Configure no painel do Render. **Nunca** coloque valores no código nem em commi
 | `TURN_MONTHLY_CAP_GB` | Limite mensal de relay e SFU (padrão: 900 GB) |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Logs de erro e de qualidade, total de uso e bloqueios de sala |
 | `ADMIN_KEY` | Chave da rota de moderação `/api/admin/close-room`. Sem ela, a rota fica desligada. |
+| `TRUST_PROXY` | Quantos proxies na frente do servidor contam para achar o IP de quem chama, usado nos limites por IP (padrão: 1, o do Render; `false` para nenhum). Mude só se puser uma CDN ou outro proxy na frente. |
+| `MAX_ROOMS`, `MAX_ROOM_KEYS` | Tetos de memória: salas abertas ao mesmo tempo (padrão: 20000) e donos de sala guardados (padrão: 200000). Com um deles cheio, `/api/room/create` responde 503. |
+| `ERROR_ROWS_PER_HOUR`, `BAN_ROWS_PER_HOUR`, `ROOM_KEY_ROWS_PER_HOUR` | Linhas por hora, somando todo mundo, que o servidor grava no Supabase: logs (padrão: 2000; acima disso, `/api/errors` responde 429), expulsões (300; as que passam valem até o servidor reiniciar) e donos de sala (300; os que passam ficam na memória e o servidor tenta gravar de novo a cada 10 minutos) |
+| `CF_ANALYTICS_REFRESH_MS` | De quanto em quanto tempo o servidor relê o consumo oficial da Cloudflare (padrão: 5 minutos) |
 
 ## Build
 
@@ -90,7 +94,8 @@ Configure no painel do Render. **Nunca** coloque valores no código nem em commi
 ## Segurança
 
 - **Salas:** quem cria a sala recebe uma chave de host. Só ela permite transmitir na sala, então ninguém que tenha o link consegue tomar a transmissão. As mensagens de sinalização só circulam entre membros da mesma sala.
-- **Servidor:** limites por IP nas rotas que gravam ou alocam recursos, cabeçalhos de segurança (CSP, nosniff, anti-iframe), códigos de sala validados e registros internos (uso, bloqueios) que não podem ser forjados pela rota pública de logs.
+- **Relay e servidor de mídia:** credenciais TURN, sessões do SFU e relatórios de uso só para quem está numa sala. Cada página ou app manda uma chave aleatória (`X-Client-Key`) que o servidor liga à sua conexão na sala; só quem transmite publica no SFU, e quem assiste só puxa o que foi anunciado na própria sala. Versões do app sem essa chave continuam funcionando, só com conexão direta.
+- **Servidor:** limites por IP nas rotas que gravam ou alocam recursos, tetos de memória e de linhas gravadas por hora, cabeçalhos de segurança (CSP, nosniff, anti-iframe), códigos de sala e mensagens de sinalização validados e registros internos (uso, bloqueios, donos, expulsões) que não podem ser forjados pela rota pública de logs.
 - **App:** `contextIsolation` ligado, sem Node na interface, navegação e janelas novas bloqueadas, permissões restritas a captura de tela e área de transferência, e nenhum script carregado de fora (o cliente do Socket.IO vem junto com o app).
 - **Atualização:** o instalador só roda se o tamanho e o SHA-512 baterem com o que o servidor publica.
 

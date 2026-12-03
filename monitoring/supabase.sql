@@ -10,10 +10,11 @@ create index if not exists error_logs_source_created_at on public.error_logs (so
 
 create schema if not exists monitoring;
 
--- Números e sim/não guardados no JSON; qualquer outra coisa vira vazio em vez de quebrar a consulta
+-- Números e sim/não guardados no JSON; qualquer outra coisa (um número comprido demais também) vira vazio em vez
+-- de quebrar a consulta
 create or replace function monitoring.num(v text) returns numeric
 language sql immutable as $$
-  select case when v ~ '^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$' then v::numeric end
+  select case when length(v) <= 50 and v ~ '^-?[0-9]{1,20}(\.[0-9]{1,20})?([eE][-+]?[0-9]{1,2})?$' then v::numeric end
 $$;
 
 create or replace function monitoring.flag(v text) returns boolean
@@ -79,7 +80,7 @@ select
     when 'host-upload' then 'upload de quem transmite'
     when 'host-cpu' then 'processador de quem transmite'
     when 'host-slow' then 'lentidão de quem transmite'
-    else j.c->>'diag'
+    else 'outro'
   end as diagnosis
 from public.error_logs l
 cross join lateral (select l.context::jsonb as c) j

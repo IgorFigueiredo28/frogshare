@@ -132,12 +132,15 @@ function alertRules(ds) {
     ]
   });
   return [
+    // The error text comes from anyone who can reach /api/errors: in Discord it goes as code, with only
+    // letters, digits and plain punctuation (no markdown, links, mentions or backticks to break out of it)
     rule('frogshare-erro-novo', 'Erro novo', `
-      SELECT e.message AS erro, e.origin AS onde, count(*) AS vezes FROM monitoring.errors e
+      SELECT regexp_replace(regexp_replace(e.message, '[^A-Za-z0-9À-ÿ .,:;''"=+?!%/()-]', ' ', 'g'), '://', ': //', 'g') AS erro,
+        e.origin AS onde, count(*) AS vezes FROM monitoring.errors e
       WHERE e.time > now() - interval '1 hour' AND NOT EXISTS (
         SELECT 1 FROM monitoring.errors o WHERE o.message = e.message AND o.time <= now() - interval '1 hour' AND o.time > now() - interval '31 days')
       GROUP BY 1, 2`, 'gt', 0, {
-      summary: 'Erro que não aparecia há 30 dias ({{ $labels.onde }}): {{ $labels.erro }}. {{ $values.B }} vez(es) na última hora.'
+      summary: 'Erro que não aparecia há 30 dias ({{ $labels.onde }}): `{{ $labels.erro }}`. {{ $values.B }} vez(es) na última hora.'
     }),
     rule('frogshare-muitos-erros', 'Muitos erros', `
       SELECT count(*) AS erros FROM monitoring.errors WHERE time > now() - interval '1 hour'`, 'gt', 20, {

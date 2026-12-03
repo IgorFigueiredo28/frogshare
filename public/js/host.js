@@ -51,6 +51,7 @@ let roomId = null;
 let hostKey = null;
 let signalServer = '';
 let isStreaming = false;
+let starting = false; // the start button was pressed and the stream isn't on yet
 
 // Group streaming: the room owner can let up to 3 friends stream in the same room, and viewers pick
 // whose screen to watch. A friend's app joins as a guest, opened by the site's "Compartilhar minha
@@ -63,23 +64,47 @@ function nickname() {
   try { return (localStorage.getItem(NICK_KEY) || '').trim().slice(0, 24); } catch { return ''; }
 }
 
+const randomKey = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'[b & 63]).join('');
+// A key for this run of the app alone, sent when joining and with the calls that use the relay or the
+// media server: the server lets only people in a room use those, and knows who asks by it (from 1.8.1)
+const clientKey = randomKey(32);
+// Streaming in a friend's group goes by a key the app keeps, as a viewer's page does: someone the owner
+// removed can't come back through the group, and a locked room lets in only those it already knows
+const VIEWER_ID_KEY = 'fs-viewer-key';
+function appViewerKey() {
+  let key = '';
+  try { key = localStorage.getItem(VIEWER_ID_KEY) || ''; } catch {}
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(key)) {
+    key = randomKey(18);
+    try { localStorage.setItem(VIEWER_ID_KEY, key); } catch {}
+  }
+  return key;
+}
+
 const FALLBACK_ICE = {
   iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }]
 };
-let iceCache = { config: null, fetchedAt: 0 };
+let iceCache = { config: null, fetchedAt: 0, turn: false };
+let icePending = null;
 
-// TURN credentials come from the signaling server so they can rotate without an app update
-async function getIceConfig() {
-  if (iceCache.config && Date.now() - iceCache.fetchedAt < 3600000) return iceCache.config;
-  try {
-    const url = await getSignalUrl();
-    const res = await fetch(`${url}/api/ice-servers`);
-    const data = await res.json();
-    iceCache = { config: { iceServers: data.iceServers }, fetchedAt: Date.now() };
-    return iceCache.config;
-  } catch {
-    return iceCache.config || FALLBACK_ICE;
-  }
+// TURN credentials come from the signaling server so they can rotate without an app update. The server
+// hands them only to someone in a room, and they expire: an answer with them is kept for an hour, one
+// without them for a few seconds (asked before joining, or while the relay was off).
+function getIceConfig() {
+  const maxAge = iceCache.turn ? 3600000 : 20000;
+  if (iceCache.config && Date.now() - iceCache.fetchedAt < maxAge) return Promise.resolve(iceCache.config);
+  icePending = icePending || (async () => {
+    try {
+      const url = await getSignalUrl();
+      const res = await fetch(`${url}/api/ice-servers`, { headers: { 'X-Client-Key': clientKey } });
+      const data = await res.json();
+      iceCache = { config: { iceServers: data.iceServers }, fetchedAt: Date.now(), turn: !!data.hasTurn };
+      return iceCache.config;
+    } catch {
+      return iceCache.config || FALLBACK_ICE;
+    }
+  })().finally(() => { icePending = null; });
+  return icePending;
 }
 
 async function iceDiagnostics(peer) {
@@ -573,13 +598,16 @@ async function createAudioTrackFromProcess(sampleRate, channels) {
 }
 
 // ======== Room Management (persistent) ========
-async function ensureRoom() {
+// guestRoom: the friend's room this start was for, read when the start button was pressed (an invite that
+// arrives later can't move the stream), or null for our own room
+async function ensureRoom(guestRoom = group.guestRoom) {
   // Socket.IO reconnects on its own; recreating here would orphan viewers in the old room
   if (roomId && socket) return;
 
   signalServer = await window.electronAPI.getSignalServer();
-  if (group.guestRoom) {
-    roomId = group.guestRoom;
+  const asGuest = !!guestRoom;
+  if (asGuest) {
+    roomId = guestRoom;
     hostKey = null;
   } else {
     // The same room every time, so the link friends saved keeps working (see "fixed link" below)
@@ -590,19 +618,22 @@ async function ensureRoom() {
 
   socket = io(signalServer);
   const joinAsHost = () => {
-    if (group.guestRoom) {
-      socket.emit('join-room', { roomId, asHost: true, coHost: true, appVersion, name: nickname() });
+    if (asGuest) {
+      socket.emit('join-room', { roomId, asHost: true, coHost: true, appVersion, name: nickname(), viewerKey: appViewerKey(), clientKey });
     } else {
-      socket.emit('join-room', { roomId, asHost: true, appVersion, hostKey, name: nickname() });
+      socket.emit('join-room', { roomId, asHost: true, appVersion, hostKey, name: nickname(), clientKey });
       // A restarted server forgets the room; bring the group and the lock back with it
       if (group.enabled) socket.emit('group-mode', { enabled: true });
       if (roomLocked) socket.emit('lock-room', { locked: true });
     }
-    // The server forgets the SFU session when the host socket drops
+    // The server forgets the SFU session when the host socket drops. A restarted server doesn't know the
+    // session at all and answers 'sfu-refused' (see there).
     if (sfu.active) socket.emit('sfu-start', { sessionId: sfu.sessionId, tracks: sfu.tracks, main: sfu.main });
     viewerListPrimed = false;
+    icePrimed = false;
     sendGame();
   };
+  let icePrimed = false;
   socket.on('connect', joinAsHost);
 
   let rejectedOnce = false;
@@ -701,9 +732,10 @@ async function ensureRoom() {
 
   socket.on('answer', async ({ from, answer, sid }) => {
     const pc = peerConnections.get(from);
-    if (!pc || pc.signalingState !== 'have-local-offer') return;
-    // An answer to a superseded offer carries the wrong ICE credentials and would wedge the new peer
-    if (sid !== undefined && sid !== pc.sid) return;
+    if (!pc || pc.signalingState !== 'have-local-offer' || typeof answer?.sdp !== 'string') return;
+    // An answer to a superseded offer carries the wrong ICE credentials and would wedge the new peer.
+    // The viewer's page always says which offer it answers.
+    if (sid !== pc.sid) return;
     try {
       await pc.setRemoteDescription({ type: answer.type, sdp: tuneAnswerSdp(answer.sdp) });
       for (const c of pc.pendingIce.splice(0)) pc.addIceCandidate(c).catch(() => {});
@@ -715,12 +747,25 @@ async function ensureRoom() {
 
   socket.on('ice-candidate', ({ from, candidate, sid }) => {
     const pc = peerConnections.get(from);
-    if (!pc || (sid !== undefined && sid !== pc.sid)) return;
+    if (!pc || sid !== pc.sid) return;
     if (pc.remoteDescription) pc.addIceCandidate(candidate).catch(() => {});
-    else pc.pendingIce.push(candidate);
+    else if (pc.pendingIce.length < MAX_PENDING_ICE) pc.pendingIce.push(candidate);
+  });
+
+  // A restarted server doesn't know the media server session we announced again: viewers can't be pointed
+  // at it, so everyone gets a direct link and the media server comes back later with a new session
+  socket.on('sfu-refused', ({ sessionId } = {}) => {
+    if (!sfu.active || sessionId !== sfu.sessionId) return;
+    reportError('SFU session refused by the server', null, { viewers: roomViewerCount });
+    sfu.cooldownUntil = Date.now() + 60000;
+    stopSfu(false);
+    if (!isStreaming || !localStream) return;
+    for (const v of viewerList) if (v?.id && !peerConnections.has(v.id)) createOfferForViewer(v.id);
   });
 
   socket.on('room-update', ({ viewerCount: count, group: groupOn, hosts, locked }) => {
+    // In the room now: the relay is ready before the first viewer's offer needs it
+    if (!icePrimed) { icePrimed = true; getIceConfig(); }
     roomViewerCount = count;
     group.hosts = Array.isArray(hosts) ? hosts : [];
     if (!group.guestRoom) group.enabled = !!groupOn;
@@ -1106,10 +1151,14 @@ btnStart.addEventListener('click', async () => {
   }
   btnStart.disabled = true;
   btnStart.textContent = 'Iniciando…';
+  // The room is the one on screen when the button was pressed: an invite arriving during the seconds
+  // the start takes can't send this stream to another room (see handleGroupInvite)
+  starting = true;
+  const guestRoom = group.guestRoom;
 
   try {
     const mode = getAudioMode();
-    if (group.guestRoom && roomId && roomId !== group.guestRoom) leaveRoomConnection();
+    if (guestRoom && roomId && roomId !== guestRoom) leaveRoomConnection();
     const isResume = !!roomId;
 
     // 1. Capture video with cursor hidden
@@ -1170,7 +1219,7 @@ btnStart.addEventListener('click', async () => {
     syncPreview();
 
     // 3. Create or reuse room
-    await ensureRoom();
+    await ensureRoom(guestRoom);
     isStreaming = true;
     renderExcludeDiscord();
     window.electronAPI.setStreamingPriority(true);
@@ -1197,6 +1246,8 @@ btnStart.addEventListener('click', async () => {
     reportError('Start streaming failed: ' + err.message, err.stack);
     btnStart.disabled = false;
     btnStart.textContent = startLabel();
+  } finally {
+    starting = false;
   }
 });
 
@@ -1223,6 +1274,10 @@ async function configureVideoSender(pc, maxBitrate, label) {
     reportError('setParameters failed: ' + err.message, err.stack, { viewerId: label });
   }
 }
+
+// A viewer's page answers in well under a second; candidates before the answer are a handful
+const UNANSWERED_MS = 30000;
+const MAX_PENDING_ICE = 64;
 
 async function createOfferForViewer(viewerId) {
   const existing = peerConnections.get(viewerId);
@@ -1266,6 +1321,13 @@ async function createOfferForViewer(viewerId) {
       if (peerConnections.get(viewerId) === pc) peerConnections.delete(viewerId);
     }
   };
+  // An offer nobody answers doesn't wait (and keep what came with it) until that viewer leaves
+  setTimeout(() => {
+    if (peerConnections.get(viewerId) === pc && !pc.remoteDescription) {
+      pc.close();
+      peerConnections.delete(viewerId);
+    }
+  }, UNANSWERED_MS);
 
   if (peerConnections.get(viewerId) !== pc) return;
   const offer = await pc.createOffer();
@@ -1462,7 +1524,7 @@ function handleGroupInvite(invite) {
   const room = invite?.room;
   if (typeof room !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(room)) return;
   if (group.guestRoom === room) return;
-  if (isStreaming) {
+  if (isStreaming || starting) {
     showToast('Pare a sua transmissão antes de entrar na transmissão em grupo.');
     return;
   }
@@ -1506,7 +1568,8 @@ function exitGuestMode() {
   btnStart.textContent = startLabel();
 }
 
-document.getElementById('btn-group-cancel').addEventListener('click', exitGuestMode);
+// While a start is under way the room it was pressed for stays (it's on its way there already)
+document.getElementById('btn-group-cancel').addEventListener('click', () => { if (!starting) exitGuestMode(); });
 window.electronAPI.onGroupInvite?.(handleGroupInvite);
 window.electronAPI.takeGroupInvite?.().then(handleGroupInvite).catch(() => {});
 renderGroupUi();
@@ -1563,7 +1626,7 @@ async function sfuFetch(method, path, body) {
   const url = await getSignalUrl();
   const res = await fetch(`${url}/api/sfu${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Client-Key': clientKey },
     body: JSON.stringify({ roomId, ...body })
   });
   const data = await res.json().catch(() => ({}));
@@ -2052,9 +2115,10 @@ function flushRelayUsage() {
   if (relayBytesPending <= 0) return;
   const bytes = Math.round(relayBytesPending);
   relayBytesPending = 0;
+  // The key says it's us streaming in a room; the server counts nothing reported without it
   getSignalUrl().then(url => fetch(`${url}/api/relay-usage`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Client-Key': clientKey },
     body: JSON.stringify({ bytes })
   })).catch(() => { relayBytesPending += bytes; });
 }
@@ -3540,9 +3604,9 @@ let lastWarmAt = 0;
 function warmServer() {
   if (Date.now() - lastWarmAt < 10 * 60 * 1000) return;
   lastWarmAt = Date.now();
+  // (The relay's credentials come only after joining a room: see 'room-update')
   getSignalUrl().then(url => {
     fetch(`${url}/health`).catch(() => {});
-    getIceConfig();
   });
 }
 warmServer();

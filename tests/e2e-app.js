@@ -138,8 +138,10 @@ app.whenReady().then(async () => {
       const el = [...document.querySelectorAll('#source-grid .source-item')].find(e => e.textContent.includes('FS-TEST-SOURCE'));
       return !!el?.querySelector('.is-minimized') && selectedSourceId === window.fsTestSource;
     })()`, 8000));
-    await evalApp(`updateStartButton(); btnStart.click(); true`);
+    // A frogshare:// invite that arrives while the start is under way can't send the stream elsewhere
+    await evalApp(`updateStartButton(); btnStart.click(); handleGroupInvite({ room: 'convite-no-meio' }); true`);
     check('começa a transmitir no próprio link', await untilApp(`isStreaming && roomId === '${name}'`, 15000));
+    check('um convite que chega durante o início não muda a sala', await evalApp(`group.guestRoom === null && roomId === '${name}'`));
     check('com a janela minimizada, vai ao ar com o "já volta"', await untilApp(`standby.active && standby.id === window.fsTestSource`, 5000));
 
     const v1 = viewer('a1-' + Date.now());
@@ -234,6 +236,26 @@ app.whenReady().then(async () => {
     await evalApp(`(() => { const li = [...document.querySelectorAll('#viewer-list li')].find(l => l.textContent.includes('Ana')); const b = li.querySelector('.viewer-kick'); b.click(); b.click(); return true; })()`);
     check('tirar alguém pela lista do app', await until(v1, `document.body.dataset.state === 'kicked'`, 6000));
     v1.destroy();
+
+    // A restarted server doesn't know the media server session the app announces again and answers
+    // 'sfu-refused' (played out here, the media server can't run): the app drops it and gives whoever is
+    // watching a direct link at once, instead of leaving them on a session nobody can be pointed at
+    const SID = 'abcdef0123456789abcdef0123456789';
+    await evalApp(`(() => { const pc = new RTCPeerConnection(); pc.createdAt = performance.now(); pc.addTransceiver(localStream.getVideoTracks()[0], { direction: 'sendonly' });
+      Object.assign(sfu, { pc, active: true, sessionId: '${SID}', tracks: ['video', 'audio'], cooldownUntil: 0, enabled: true, checkedAt: Date.now(), lowSince: 0 }); return true; })()`);
+    const v3 = viewer('a3-' + Date.now());
+    await v3.loadURL(`${BASE}/s/${name}`);
+    const listed = await untilApp(`viewerList.length === 1`, 8000);
+    await wait(1000);
+    const directBefore = await evalApp(`peerConnections.size`);
+    await evalApp(`socket.listeners('sfu-refused').forEach(f => f({ sessionId: '${SID}' })); true`);
+    const offered = await untilApp(`peerConnections.size === 1`, 2000);
+    const backLive = await until(v3, `document.body.dataset.state === 'live' && remoteVideo.videoWidth > 0`, 12000);
+    const sfuAfter = await evalApp(`({ active: sfu.active, cooldown: sfu.cooldownUntil > Date.now() })`);
+    check('sessão do servidor de mídia recusada: o app volta ao direto na hora', listed && directBefore === 0 && offered && backLive && !sfuAfter.active && sfuAfter.cooldown,
+      JSON.stringify({ listed, directBefore, offered, backLive, ...sfuAfter }));
+    v3.destroy();
+    await evalApp(`sfu.cooldownUntil = 0; true`);
 
     // The media server can't run here, so its two failure paths are played out on a local connection.
     // 1) A link still connecting when the picture changes gets the new picture too (1.7.1 left it on
