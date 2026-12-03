@@ -92,7 +92,7 @@
     "socket.io-client": "^4.7.5"
   },
   "devDependencies": {
-    "electron": "^44.5.1",
+    "electron": "^44.11.6",
     "electron-builder": "^26.15.3"
   }
 }
