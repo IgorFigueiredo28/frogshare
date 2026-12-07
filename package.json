@@ -94,5 +94,12 @@
   "devDependencies": {
     "electron": "^44.11.6",
     "electron-builder": "^26.15.3"
+  },
+  "overrides": {
+    "engine.io-client": {
+      "ws": "^8.23.1"
+    },
+    "minimatch@^9": "^11.0.10",
+    "minimatch@^10": "^11.0.10"
   }
 }
