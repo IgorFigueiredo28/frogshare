@@ -888,11 +888,24 @@ ipcMain.handle('open-download', (event, url) => {
 });
 
 // ======== In-app update ========
-// The installer lives on Google Drive. The signaling server publishes its version, size and
+// The installer is attached to the GitHub release. The signaling server publishes its version, size and
 // SHA-512; nothing runs unless the downloaded file matches that hash exactly.
 let downloadedUpdate = null;
 let updateDownload = null;
 let installerLaunched = false;
+// Some PCs never let the downloaded installer start: an antivirus, or Windows' own app control, refusing an
+// unsigned program from the temp folder ("spawn UNKNOWN", seen from 1.4.4, 1.6.1 and 1.7.3, whose updates
+// then never installed). That is remembered here, so the next launch offers the download in the browser.
+const INSTALL_BLOCKED_MSG = 'o Windows ou o antivírus bloqueou o instalador';
+const installBlockedFile = () => path.join(app.getPath('userData'), 'update-blocked.json');
+function installBlockedFor(version) {
+  try {
+    const mark = JSON.parse(fs.readFileSync(installBlockedFile(), 'utf8'));
+    if (mark?.version === version) return true;
+    fs.rmSync(installBlockedFile(), { force: true });
+  } catch {}
+  return false;
+}
 
 function versionOlder(a, b) {
   const pa = String(a || '0').split('.').map(n => parseInt(n, 10) || 0);
@@ -988,6 +1001,8 @@ ipcMain.handle('download-update', async () => {
     // A second click while downloading joins the same download
     updateDownload = updateDownload || downloadUpdate();
     downloadedUpdate = await updateDownload;
+    // Closing the app still tries the silent install; the banner points to the browser meanwhile
+    if (installBlockedFor(downloadedUpdate.version)) return { ok: false, error: INSTALL_BLOCKED_MSG, version: downloadedUpdate.version };
     return { ok: true, version: downloadedUpdate.version };
   } catch (err) {
     reportMainError('Update download failed: ' + err.message, err.stack);
@@ -1013,15 +1028,46 @@ ipcMain.handle('install-update', async () => {
     if (response !== 0) return { ok: false, cancelled: true };
   }
   // /S installs silently; --force-run reopens the app when it's done
-  launchInstaller(['/S', '--force-run']);
+  if (!(await launchInstaller(['/S', '--force-run']))) return { ok: false, error: INSTALL_BLOCKED_MSG };
   setTimeout(() => app.quit(), 300);
   return { ok: true };
 });
 
+// Resolves whether the installer started. Windows refuses some launches right away (spawn throws
+// "UNKNOWN") and others a moment later (an 'error' event): both used to escape, the first leaving the
+// "Reiniciar agora" button stuck and the second as an uncaught exception.
 function launchInstaller(args) {
-  if (installerLaunched) return;
+  if (installerLaunched) return Promise.resolve(true);
   installerLaunched = true;
-  spawn(downloadedUpdate.file, args, { detached: true, stdio: 'ignore' }).unref();
+  const { version, file } = downloadedUpdate;
+  return new Promise((resolve) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      installerLaunched = false;
+      try { fs.writeFileSync(installBlockedFile(), JSON.stringify({ version, at: Date.now() })); } catch {}
+      reportMainError('Update installer blocked: ' + err.message, err.stack, { version });
+      resolve(false);
+    };
+    let child;
+    try {
+      child = spawn(file, args, { detached: true, stdio: 'ignore' });
+    } catch (err) {
+      fail(err);
+      return;
+    }
+    // Unref at once, as before, so quitting never waits on the installer; Node still delivers 'spawn' or
+    // 'error' on the next tick
+    child.unref();
+    child.on('error', fail);
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      try { fs.rmSync(installBlockedFile(), { force: true }); } catch {}
+      resolve(true);
+    });
+  });
 }
 
 // A downloaded update installs itself when the app is closed, so nobody has to click anything.

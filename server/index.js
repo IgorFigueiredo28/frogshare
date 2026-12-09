@@ -873,6 +873,11 @@ const allowErrorRow = allowance(envNumber('ERROR_ROWS_PER_HOUR', 2000), 3600000)
 const DIAG_REASONS = new Set(['network-loss', 'network-delay', 'device', 'host-capture', 'host-upload', 'host-cpu', 'host-slow']);
 // Text that ends up in the operator's alerts can't ping a whole Discord channel
 const quietMentions = (s) => s.replace(/@(everyone|here)/gi, '@​$1');
+// A path inside someone's user folder carries their account name (an error from the app's own process
+// once logged C:\Users\<name>\AppData\...): the name never reaches the log
+const hidePersonalPaths = (s) => s
+  .replace(/([A-Za-z]:[\\/]+Users[\\/]+)[^\\/:*?"<>|\r\n]+/gi, '$1***')
+  .replace(/(\/(?:Users|home)\/)[^/\s'"():]+/g, '$1***');
 
 // Error logging proxy — clients POST here, server forwards to Supabase
 app.post('/api/errors', rateLimit(60, 60000), asyncRoute(async (req, res) => {
@@ -897,8 +902,8 @@ app.post('/api/errors', rateLimit(60, 60000), asyncRoute(async (req, res) => {
       body: JSON.stringify({
         source,
         level: str(body.level, 20) || 'error',
-        message: quietMentions(message),
-        stack: str(body.stack, 10000) || null,
+        message: quietMentions(hidePersonalPaths(message)),
+        stack: hidePersonalPaths(str(body.stack, 10000)) || null,
         context,
         room_id: str(body.room_id, 50) || null,
         app_version: str(body.app_version, 20) || null,

@@ -18,6 +18,10 @@ contagens) a cada 5 minutos enquanto está acordado.
 5. Numa query nova, cole e rode também [`security-fixes.sql`](security-fixes.sql): são as correções da auditoria de
    segurança de dezembro de 2026 (números gigantes de um relatório anônimo derrubavam gráficos e um alerta, e
    o painel público mostrava qualquer texto como motivo de travamento). Não pede senha e pode rodar de novo.
+6. Do mesmo jeito, rode [`error-logs-fixes.sql`](error-logs-fixes.sql). Ele tira a regra e os privilégios que
+   deixavam os papéis `anon` e `authenticated` do Supabase mexerem direto na tabela (pulando as checagens do
+   servidor) e troca por `***` o nome da conta do Windows que aparecia em caminhos de pastas nos erros. Também
+   pode rodar de novo.
 
 ## 2. Supabase: o endereço para o Grafana
 

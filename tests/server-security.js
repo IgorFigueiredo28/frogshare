@@ -424,9 +424,15 @@ let server = null;
     await report({ source: 'viewer', message: 'teste @everyone e @here', room_id: 'x' });
     await report({ source: 'viewer-stats', message: 'quality', context: { avgFps: 30, diag: '<b>compre já</b>' } });
     await report({ source: 'viewer-stats', message: 'quality', context: { avgFps: 30, diag: 'network-loss' } });
+    // The app's own process once logged a path with the Windows account name in it
+    await report({ source: 'main', message: 'Audio capture spawn error: spawn C:\\Users\\Fulano de Tal\\AppData\\Local\\Programs\\screen-share-app\\resources\\native\\AudioCapture.exe ENOENT',
+      stack: 'Error: x\n    at y (file:///C:/Users/fulano/AppData/Local/Programs/screen-share-app/resources/app.asar/src/main.js:1:1)\n    at z (/Users/fulana/Applications/FrogShare.app/Contents/Resources/app.asar/src/main.js:2:2)' });
     await wait(200);
     const msg = db.find(x => x.source === 'viewer' && x.message.startsWith('teste'));
     check('@everyone e @here não chamam o canal inteiro', !!msg && !/@everyone|@here/.test(msg.message), msg?.message);
+    const pathRow = db.find(x => x.source === 'main');
+    check('caminho da pasta do usuário chega sem o nome da conta', !!pathRow && !/fulan/i.test(pathRow.message + pathRow.stack) &&
+      pathRow.message.includes('C:\\Users\\***\\AppData') && pathRow.stack.includes('C:/Users/***/AppData') && pathRow.stack.includes('/Users/***/Applications'), pathRow?.message);
     const stats = rowsOf('viewer-stats');
     check('motivo de travamento desconhecido não é gravado', stats.some(x => x.context.diag === null) && !stats.some(x => /compre/.test(JSON.stringify(x.context))));
     check('motivo conhecido é gravado', stats.some(x => x.context.diag === 'network-loss'));
@@ -434,8 +440,8 @@ let server = null;
     check('contexto grande demais é recusado', (await report({ source: 'viewer', message: 'x', context: { big: 'x'.repeat(9000) } })).status === 413);
     const codes = [];
     for (let i = 0; i < 8; i++) codes.push((await report({ source: 'viewer', message: 'enchendo ' + i })).status);
-    const anon = db.filter(x => ['viewer', 'viewer-stats'].includes(x.source)).length;
-    check('os registros anônimos têm teto por hora (8 neste teste)', codes.filter(c => c === 429).length === 3 && anon === 8, `${codes.join(',')}; ${anon} gravados`);
+    const anon = db.filter(x => ['viewer', 'viewer-stats', 'main'].includes(x.source)).length;
+    check('os registros anônimos têm teto por hora (8 neste teste)', codes.filter(c => c === 429).length === 4 && anon === 8, `${codes.join(',')}; ${anon} gravados`);
 
     // ------------------------------------------------------------------------------------------------
     await section('Administração e prévia do link (pistas 18 e 22)');

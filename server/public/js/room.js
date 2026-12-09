@@ -105,6 +105,17 @@ function getIceConfig() {
   return icePending;
 }
 
+// The streamer's candidates as they come through the server: type and protocol only, never addresses.
+// Once a link reads 'failed', Chromium has dropped its candidate pairs and every remote candidate with
+// them, so getStats alone never said whether the streamer's candidates arrived at all.
+function noteRemoteCandidate(pc, candidate) {
+  const parts = typeof candidate?.candidate === 'string' ? candidate.candidate.split(' ') : [];
+  const i = parts.indexOf('typ');
+  if (i < 0 || !parts[i + 1]) return;
+  pc.signaled = pc.signaled || new Set();
+  if (pc.signaled.size < 12) pc.signaled.add(`${parts[i + 1]}/${String(parts[2] || '?').toLowerCase()}`);
+}
+
 async function iceDiagnostics(peer) {
   const out = { local: [], remote: [], pairs: [] };
   try {
@@ -117,6 +128,9 @@ async function iceDiagnostics(peer) {
   } catch {}
   for (const k of Object.keys(out)) out[k] = [...new Set(out[k])];
   out.hasTurn = !!iceCache.config?.iceServers.some(s => [].concat(s.urls).some(u => u.startsWith('turn')));
+  out.signaled = [...(peer.signaled || [])];
+  out.signaling = peer.signalingState;
+  out.gathering = peer.iceGatheringState;
   return out;
 }
 
@@ -898,6 +912,7 @@ socket.on('offer', async ({ from, offer, sid }) => {
   const thisPc = new RTCPeerConnection(iceConfig);
   ch.pc = thisPc;
   thisPc.pendingIce = ch.earlyIce.filter(e => e.sid === sid).map(e => e.candidate);
+  for (const c of thisPc.pendingIce) noteRemoteCandidate(thisPc, c);
   ch.earlyIce = [];
   thisPc.sid = sid;
 
@@ -961,6 +976,7 @@ socket.on('ice-candidate', ({ from, candidate, sid }) => {
     return;
   }
   if (sid !== undefined && sid !== ch.pc.sid) return;
+  noteRemoteCandidate(ch.pc, candidate);
   if (ch.pc.remoteDescription) ch.pc.addIceCandidate(candidate).catch(() => {});
   else ch.pc.pendingIce.push(candidate);
 });

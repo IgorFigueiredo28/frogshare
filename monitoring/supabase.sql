@@ -158,7 +158,8 @@ cross join lateral (
 where l.source = 'web-host-stats';
 
 -- Erros do app, da sala e da transmissão pelo navegador; números e códigos (ids de sala, sessões) viram
--- N e # na mensagem, para erros iguais se juntarem e nenhum id aparecer
+-- N e # na mensagem, para erros iguais se juntarem e nenhum id aparecer, e o nome da conta nos caminhos
+-- (C:\Users\<nome>, /Users/<nome>) vira ***
 create or replace view monitoring.errors as
 select
   l.created_at as time,
@@ -172,7 +173,10 @@ select
   l.app_version,
   monitoring.browser(l.user_agent) as browser,
   monitoring.platform(l.user_agent) as platform,
-  left(regexp_replace(regexp_replace(coalesce(l.message, ''), '[0-9a-f]{8,}', '#', 'gi'), '[0-9]+', 'N', 'g'), 200) as message
+  left(regexp_replace(regexp_replace(regexp_replace(regexp_replace(coalesce(l.message, ''),
+    '([A-Za-z]:[\\/]+Users[\\/]+)[^\\/:*?"<>|[:cntrl:]]+', '\1***', 'gi'),
+    '(/(Users|home)/)[^/[:space:]''"():]+', '\1***', 'g'),
+    '[0-9a-f]{8,}', '#', 'gi'), '[0-9]+', 'N', 'g'), 200) as message
 from public.error_logs l
 where l.source in ('host', 'main', 'viewer', 'web-host');
 

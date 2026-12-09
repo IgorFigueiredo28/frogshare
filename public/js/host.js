@@ -107,6 +107,17 @@ function getIceConfig() {
   return icePending;
 }
 
+// The other side's candidates as they come through the server: type and protocol only, never addresses.
+// Once a link reads 'failed', Chromium has dropped its candidate pairs and every remote candidate with
+// them, so getStats alone never said whether the viewer's candidates arrived at all.
+function noteRemoteCandidate(pc, candidate) {
+  const parts = typeof candidate?.candidate === 'string' ? candidate.candidate.split(' ') : [];
+  const i = parts.indexOf('typ');
+  if (i < 0 || !parts[i + 1]) return;
+  pc.signaled = pc.signaled || new Set();
+  if (pc.signaled.size < 12) pc.signaled.add(`${parts[i + 1]}/${String(parts[2] || '?').toLowerCase()}`);
+}
+
 async function iceDiagnostics(peer) {
   const out = { local: [], remote: [], pairs: [] };
   try {
@@ -118,6 +129,9 @@ async function iceDiagnostics(peer) {
     }
   } catch {}
   for (const k of Object.keys(out)) out[k] = [...new Set(out[k])];
+  out.signaled = [...(peer.signaled || [])];
+  out.signaling = peer.signalingState;
+  out.gathering = peer.iceGatheringState;
   return out;
 }
 
@@ -748,6 +762,7 @@ async function ensureRoom(guestRoom = group.guestRoom) {
   socket.on('ice-candidate', ({ from, candidate, sid }) => {
     const pc = peerConnections.get(from);
     if (!pc || sid !== pc.sid) return;
+    noteRemoteCandidate(pc, candidate);
     if (pc.remoteDescription) pc.addIceCandidate(candidate).catch(() => {});
     else if (pc.pendingIce.length < MAX_PENDING_ICE) pc.pendingIce.push(candidate);
   });
@@ -2751,7 +2766,8 @@ async function startUpdate(latest) {
   btnUpdate.textContent = 'Reiniciar agora';
   btnUpdate.onclick = async () => {
     btnUpdate.disabled = true;
-    const install = await window.electronAPI.installUpdate();
+    // A failure in the app's own process still ends in the browser download, never in a stuck button
+    const install = await window.electronAPI.installUpdate().catch(() => ({ ok: false, error: 'o instalador não abriu' }));
     if (install.ok) {
       btnUpdate.textContent = 'Instalando…';
     } else if (install.cancelled) {
