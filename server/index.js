@@ -170,20 +170,20 @@ app.get('/health', (req, res) => res.send('ok'));
 // Hosts on old builds encode on the CPU once per viewer and stutter badly, and nothing told
 // anyone. The app checks this on start; viewers are told when the room's host is behind.
 const LATEST_APP = {
-  version: '1.8.2',
+  version: '1.8.3',
   // Below this, viewers are asked to have the host update. Before 1.6.6 the screen was captured the old
   // way (DXGI): ~32 fps at most, ~12% of a heavy game's FPS, and the mouse cursor drawn into the stream
   // (Chromium composites it whatever getDisplayMedia asks; measured 2026-10-19). 1.6.6+ uses Windows
   // Graphics Capture, which never draws it.
   minimum: '1.6.6',
   // The Windows installer attached to this version's GitHub release (the repo is public)
-  url: 'https://github.com/IgorFigueiredo28/frogshare/releases/download/v1.8.2/FrogShare.Setup.1.8.2.exe',
+  url: 'https://github.com/IgorFigueiredo28/frogshare/releases/download/v1.8.3/FrogShare.Setup.1.8.3.exe',
   // Exactly that file: the in-app updater refuses anything that doesn't match
-  size: 112194617,
-  sha512: 'ltsGJGn8B9yHArXqOyFwczq5K3OSWWndJBAcY226dX9XKvUf/z8x/hHG/nsWGVmGRwOmHwxW8jpFyTCGCamuFQ==',
+  size: 112195703,
+  sha512: 'mmO75heaqQgl4p3P69eqjtHACwEP4n7fxqzpTK4ySDE3jZjR5Hof9Nye0zivv8e4N4rK7BEFowgvNifr+SbI+A==',
   // Apple Silicon .dmg, built for this version by .github/workflows/mac-dmg.yml and attached to its release
   // (set it once that run is green). The site hides its download button while this is null.
-  macUrl: 'https://github.com/IgorFigueiredo28/frogshare/releases/download/v1.8.2/FrogShare-1.8.2-arm64.dmg'
+  macUrl: 'https://github.com/IgorFigueiredo28/frogshare/releases/download/v1.8.3/FrogShare-1.8.3-arm64.dmg'
 };
 
 function versionOlder(a, b) {
