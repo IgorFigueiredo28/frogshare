@@ -63,7 +63,8 @@ function showWindowQuietly(sourceId, cmd) {
   const hwnd = /^window:(\d+):/.exec(sourceId)[1];
   return new Promise(resolve => execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command',
     `Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int c);'; [void][W.U]::ShowWindowAsync([IntPtr]${hwnd}, ${cmd})`],
-    { timeout: 60000 }, () => resolve()));
+    // windowsHide: this process has no console, so without it each call flashes a terminal window
+    { timeout: 60000, windowsHide: true }, () => resolve()));
 }
 
 app.whenReady().then(async () => {

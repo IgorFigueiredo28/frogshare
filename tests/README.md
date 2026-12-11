@@ -19,8 +19,44 @@ janelas de teste ficam escondidas e mudas (nada toca no alto-falante, nada rouba
    | `npx electron tests/e2e-viewer.js` | Página de quem assiste: link curto, nomes, reações, economia de dados, volume equilibrado, print, clipe, zoom, modo cinema, atalhos, "por que trava", tirado/trancada, salas recentes, mixer do grupo |
    | `npx electron tests/e2e-webhost.js` | Transmitir pelo navegador (`/transmitir`, e o endereço antigo levando até ele), sozinho e entrando no grupo de um amigo, e a volta ao direto quando o servidor recusa a sessão do servidor de mídia |
    | `npx electron tests/e2e-app.js` | O app (escondido, perfil próprio): link fixo e com nome, câmera falsa no canto, lista de quem assiste, reações, economia de dados, pausa rápida, janela que não dá para capturar nunca vira a tela inteira, jogo minimizado com "já volta" até voltar, nome do jogo, câmera em qualquer lugar e com a tela parada, servidor de mídia que não manda vídeo ou que o servidor recusa, convite de grupo que chega no meio do início, atalho global, trancar e expulsar |
+   | `npx electron tests/e2e-native.js` | A captura direta (só no Windows): 60 e 30 fps até quem assiste, câmera junto, o capturador que cai e volta sozinho, trocar para a captura do Chromium ao vivo e voltar, pausa, um início que falha (a sala não responde) não deixa captura nem som rodando, e a captura de 1 fps ao lado, que deixa o app ver qual codificador está em uso |
 
 O teste do app usa a câmera falsa do Chromium e entrega ao app um canvas no lugar da captura (a captura
 rápida do Windows não pega janelas fora dos monitores); todo o resto é o código de verdade.
+
+O teste da captura direta põe o capturador nativo no modo cartão de teste (uma imagem laranja no lugar da
+tela). A captura de 1 fps ao lado abre de verdade, mas na tela de teste do próprio Chromium (id -3, um
+desenho): nenhum dos dois olha a tela.
+
+## Medir com um jogo de verdade
+
+`tests\medir-captura.ps1` mede quanto cada captura custa ao jogo e quantos fps a transmissão manda. São
+8 medições de cerca de 1,5 min (uns 15 min no total): o jogo sozinho, a captura antiga (a de quem tem
+Windows 10), a captura direta e a captura de hoje deste PC, duas vezes cada, em ordem trocada. O
+FrogShare de teste e quem assiste falam com um servidor local, e os resultados ficam em
+`tests\resultados` (fora do Git). Nada sai do PC.
+
+1. **PresentMon**, a ferramenta da Intel que mede o FPS do jogo: em
+   https://github.com/GameTechDev/PresentMon/releases, na versão 2.x mais nova, baixe
+   `PresentMon-<versão>-x64.exe`. Não precisa instalar.
+2. Feche o FrogShare instalado (ícone perto do relógio > Sair).
+3. Abra o jogo e vá para um lugar onde dá para ficar parado (treino, menu de prática). Para saber o nome
+   do executável: Gerenciador de Tarefas > Detalhes (por exemplo `League of Legends.exe`).
+4. Num PowerShell comum, na pasta do projeto:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File tests\medir-captura.ps1 -Jogo "League of Legends.exe" -PresentMon "$env:USERPROFILE\Downloads\PresentMon-2.3.0-x64.exe"
+   ```
+
+5. Em cada medição: clique em **Sim** no aviso do Windows (o PresentMon precisa de administrador), volte
+   para o jogo com Alt+Tab e fique parado, olhando para o mesmo ponto. Depois de 1,5 min, volte ao
+   PowerShell e aperte Enter.
+6. No fim ele mostra a tabela e salva `relatorio.md` na pasta da medição.
+
+Se o jogo estiver na segunda tela, acrescente `-Tela 1`. Para conferir o roteiro sem jogo e sem
+PresentMon (com o cartão de teste no lugar da tela): `tests\medir-captura.ps1 -Ensaio`.
+
+O espectador de teste roda no mesmo PC, então o custo absoluto inclui ele decodificar a imagem: compare
+as capturas entre si.
 
 `/api/room/create` aceita 20 salas por minuto por IP: espere um pouco entre rodadas seguidas.

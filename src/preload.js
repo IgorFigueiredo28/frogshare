@@ -1,4 +1,30 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, sharedTexture } = require('electron');
+
+// Direct screen capture: each frame arrives here as a shared GPU texture (see main.js). The page gets it
+// as a VideoFrame; the texture goes back to the helper once the page says the frame was drawn or dropped,
+// or after 3 s whatever happens (a page that stopped answering mustn't keep all six).
+let nativeFrameHandler = null;
+if (sharedTexture?.setSharedTextureReceiver) {
+  sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture: imported }, id) => {
+    let frame = null;
+    try {
+      frame = imported.getVideoFrame();
+      if (!nativeFrameHandler) return;
+      let timer;
+      await Promise.race([
+        Promise.resolve(nativeFrameHandler(id, frame)).catch(() => {}),
+        new Promise((resolve) => { timer = setTimeout(resolve, 3000); })
+      ]);
+      clearTimeout(timer);
+    } catch {
+      // A frame that can't be read is skipped
+    } finally {
+      // The page's copy was moved to its worker and closed there; this one only goes if still open
+      try { frame?.close(); } catch {}
+      imported.release();
+    }
+  });
+}
 
 contextBridge.exposeInMainWorld('electronAPI', {
   getSources: () => ipcRenderer.invoke('get-sources'),
@@ -40,6 +66,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getFastCapture: () => ipcRenderer.invoke('get-fast-capture'),
   getAppHealth: () => ipcRenderer.invoke('get-app-health'),
   setFastCapture: (on, relaunch) => ipcRenderer.invoke('set-fast-capture', { on, relaunch }),
+  getNativeCapture: () => ipcRenderer.invoke('get-native-capture'),
+  startNativeCapture: (options) => ipcRenderer.invoke('start-native-capture', options),
+  stopNativeCapture: (id) => ipcRenderer.invoke('stop-native-capture', id),
+  setNativeCaptureFps: (id, fps) => ipcRenderer.invoke('set-native-capture-fps', { id, fps }),
+  // callback(id, frame) returns a promise that settles once the frame was drawn or dropped
+  onNativeFrame: (callback) => { nativeFrameHandler = callback; },
+  onNativeCaptureEnded: (callback) => {
+    ipcRenderer.on('native-capture-ended', (_, info) => callback(info));
+  },
   onGroupInvite: (callback) => {
     ipcRenderer.on('group-invite', (_, invite) => callback(invite));
   },

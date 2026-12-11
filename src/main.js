@@ -1,8 +1,9 @@
-const { app, BrowserWindow, ipcMain, desktopCapturer, session, shell, nativeTheme, systemPreferences, screen, nativeImage, dialog, Notification, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, desktopCapturer, session, shell, nativeTheme, systemPreferences, screen, nativeImage, dialog, Notification, globalShortcut, sharedTexture } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const readline = require('readline');
 const { spawn, execFile } = require('child_process');
 const { createServer } = require('./server');
 
@@ -13,6 +14,19 @@ const AUDIO_CAPTURE_BIN = isMac ? 'AudioCapture-mac' : 'AudioCapture.exe';
 const AUDIO_CAPTURE_EXE = isDev
   ? path.join(__dirname, '..', 'native', AUDIO_CAPTURE_BIN)
   : path.join(process.resourcesPath, 'native', AUDIO_CAPTURE_BIN);
+
+// Every run of the helper goes through here. It's a console program: without windowsHide, Windows may
+// give it a console window. And Windows refusing to start it (an antivirus, Smart App Control) throws
+// from spawn for some errors instead of emitting 'error': that comes back as null, never as an
+// exception in the middle of an IPC handler.
+function spawnHelper(args) {
+  try {
+    return spawn(AUDIO_CAPTURE_EXE, args, { windowsHide: true });
+  } catch (err) {
+    reportMainError('Helper spawn failed: ' + err.message, err.stack, { command: args[0] });
+    return null;
+  }
+}
 
 const SIGNAL_SERVER = process.env.SIGNAL_SERVER || 'https://frogshare.onrender.com';
 
@@ -27,7 +41,7 @@ function reportMainError(message, stack, context) {
         message: String(message).slice(0, 2000),
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: context || null,
-        app_version: '1.8.3'
+        app_version: '1.8.4'
       })
     }).catch(() => {});
   } catch {}
@@ -104,7 +118,9 @@ function loadCapturePrefs() {
   try { return { fast: true, ...JSON.parse(fs.readFileSync(CAPTURE_PREFS, 'utf8')) }; } catch { return { fast: true }; }
 }
 const capturePrefs = loadCapturePrefs();
-const fastCaptureActive = process.platform === 'win32' && capturePrefs.fast !== false;
+// Development: FS_FAST_CAPTURE=0 starts with Chromium's default capturer, like a PC with fast capture off
+// (the measurement in tests/medir-captura.ps1); the saved choice isn't touched
+const fastCaptureActive = process.platform === 'win32' && capturePrefs.fast !== false && !(isDev && process.env.FS_FAST_CAPTURE === '0');
 if (fastCaptureActive) {
   app.commandLine.appendSwitch('enable-features', 'AllowWgcScreenCapturer,AllowWgcWindowCapturer,WebRtcAllowWgcUsingTexture');
 }
@@ -125,20 +141,18 @@ ipcMain.handle('set-fast-capture', (event, { on, relaunch } = {}) => {
 
 // For host-stats: CPU of the app's processes by type (percent of one core since the last call) and,
 // once, the GPU model and driver. No personal data. Measured: getAppMetrics ~0.01 ms, basic GPU info 18 ms.
-let gpuSummary = null;
+let activeGpu = null;
+function getActiveGpu() {
+  activeGpu = activeGpu || app.getGPUInfo('basic')
+    .then((info) => { const devices = info.gpuDevice || []; return devices.find(d => d.active) || devices[0] || {}; })
+    .catch(() => ({}));
+  return activeGpu;
+}
 ipcMain.handle('get-app-health', async () => {
   const cpu = {};
   for (const m of app.getAppMetrics()) cpu[m.type] = +((cpu[m.type] || 0) + (m.cpu?.percentCPUUsage || 0)).toFixed(1);
-  if (!gpuSummary) {
-    try {
-      const devices = (await app.getGPUInfo('basic')).gpuDevice || [];
-      const dev = devices.find(d => d.active) || devices[0] || {};
-      gpuSummary = { model: dev.deviceString || null, driver: dev.driverVersion || null };
-    } catch {
-      gpuSummary = { model: null, driver: null };
-    }
-  }
-  return { cpu, gpu: gpuSummary };
+  const dev = await getActiveGpu();
+  return { cpu, gpu: { model: dev.deviceString || null, driver: dev.driverVersion || null }, os: os.release() };
 });
 
 ipcMain.handle('take-group-invite', () => {
@@ -191,7 +205,15 @@ async function createWindow() {
   mainWindow.on('minimize', showOverlay);
   for (const evt of ['restore', 'show', 'focus']) mainWindow.on(evt, hideOverlay);
   mainWindow.on('closed', () => {
+    stopAllNativeCaptures();
     if (overlayWindow && !overlayWindow.isDestroyed()) overlayWindow.destroy();
+  });
+  // A reloaded or crashed page can't take the frames any more
+  mainWindow.webContents.on('render-process-gone', stopAllNativeCaptures);
+  mainWindow.webContents.on('did-start-navigation', (details, url, isInPlace, isMainFrame) => {
+    const main = details?.isMainFrame ?? isMainFrame;
+    const sameDocument = details?.isSameDocument ?? isInPlace;
+    if (main && !sameDocument) stopAllNativeCaptures();
   });
 
   mainWindow.loadURL(`http://127.0.0.1:${serverInstance.port}/host.html`);
@@ -450,7 +472,9 @@ ipcMain.handle('watch-foreground', async (event, sourceId) => {
   const source = sources.find(s => s.id === sourceId);
   const display = screen.getAllDisplays().find(d => String(d.id) === String(source?.display_id)) || screen.getPrimaryDisplay();
   capturedDisplay = display.bounds;
-  const proc = spawn(AUDIO_CAPTURE_EXE, ['watch-foreground']);
+  const proc = spawnHelper(['watch-foreground']);
+  if (!proc) return false;
+  proc.stdin.on('error', () => {});
   foregroundProc = proc;
   let buffer = '';
   proc.stderr.on('data', (data) => {
@@ -567,6 +591,7 @@ ipcMain.handle('set-capture-source', (event, sourceId) => {
 app.on('before-quit', () => {
   stopAudioCapture();
   stopForegroundWatch();
+  stopAllNativeCaptures();
 });
 
 app.on('window-all-closed', () => {
@@ -661,7 +686,8 @@ ipcMain.handle('get-sources', async () => {
     name: s.name,
     thumbnail: s.thumbnail.toDataURL(),
     appIcon: s.appIcon ? s.appIcon.toDataURL() : null,
-    isScreen: s.id.startsWith('screen:')
+    isScreen: s.id.startsWith('screen:'),
+    displayId: s.display_id || null
   }));
   const { minimized } = await helperList;
   if (Array.isArray(minimized)) {
@@ -685,7 +711,8 @@ const PRIVACY_PANES = {
 
 function runHelperJson(args) {
   return new Promise((resolve) => {
-    const proc = spawn(AUDIO_CAPTURE_EXE, args);
+    const proc = spawnHelper(args);
+    if (!proc) return resolve({});
     let stderr = '';
     proc.stderr.on('data', (d) => { stderr += d; });
     proc.on('close', () => { try { resolve(JSON.parse(stderr.trim())); } catch { resolve({}); } });
@@ -726,7 +753,8 @@ ipcMain.handle('get-platform', () => process.platform);
 // ======== IPC: Audio Sessions ========
 ipcMain.handle('list-audio-sessions', () => {
   return new Promise((resolve) => {
-    const proc = spawn(AUDIO_CAPTURE_EXE, ['list']);
+    const proc = spawnHelper(['list']);
+    if (!proc) return resolve({ sessions: [], error: 'helper unavailable' });
     let stderr = '';
 
     proc.stderr.on('data', (data) => {
@@ -757,15 +785,22 @@ ipcMain.handle('start-audio-capture', (event, pidOrMode) => {
 
     // 'system', 'system-except:<pid>[,<pid>...]' (all of the PC but those programs) or an app's pid.
     // On Windows one program out is the system's own exclusion and more go through the helper's mix of
-    // everything else; a macOS process tap leaves out any number by itself.
+    // everything else; a macOS process tap leaves out any number by itself. On Windows "all of the PC" is
+    // every program on every playback device but FrogShare itself (the default device alone missed a game
+    // playing on a monitor's speakers or a second headset).
     const except = /^system-except:(\d+(?:,\d+){0,7})$/.exec(String(pidOrMode));
     const args = pidOrMode === 'system'
-      ? ['capture-system']
+      ? (isMac ? ['capture-system'] : ['capture-all', String(process.pid)])
       : except ? (except[1].includes(',') && !isMac ? ['capture-exclude-many', except[1]] : ['capture-exclude', except[1]])
       : ['capture', String(parseInt(pidOrMode, 10))];
 
-    const proc = spawn(AUDIO_CAPTURE_EXE, args);
+    const proc = spawnHelper(args);
+    if (!proc) {
+      resolve({ error: 'o Windows não deixou o capturador de som abrir' });
+      return;
+    }
     audioCaptureProcess = proc;
+    proc.stdin.on('error', () => {});
     // Audio glitches are far more noticeable than a dropped video frame
     try { os.setPriority(proc.pid, os.constants.priority.PRIORITY_HIGH); } catch {}
 
@@ -781,6 +816,7 @@ ipcMain.handle('start-audio-capture', (event, pidOrMode) => {
         }
         if (json.error) {
           if (!started) resolve(json);
+          reportHelperError('Audio capture error', json.error, { command: args[0], started: !!started });
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('audio-capture-error', json.error);
           }
@@ -835,21 +871,38 @@ ipcMain.handle('start-audio-capture', (event, pidOrMode) => {
 
 // Desktop capture runs in the browser process and encoding in the GPU process; without a boost
 // a GPU-bound game starves both and the stream drops to ~30fps.
+let streamingPriorityOn = false;
 function setStreamingPriority(on) {
-  const pids = app.getAppMetrics().map(m => m.pid);
+  streamingPriorityOn = on;
+  // The screen capture helper copies frames on the GPU for the stream: it goes with the app's processes
+  setProcessPriority([...app.getAppMetrics().map(m => m.pid), ...nativeCapturePids()], on);
+}
+
+function setProcessPriority(pids, on) {
   const cpu = on ? os.constants.priority.PRIORITY_ABOVE_NORMAL : os.constants.priority.PRIORITY_NORMAL;
   for (const pid of pids) {
     try { os.setPriority(pid, cpu); } catch {}
   }
   // GPU scheduling priority (D3DKMT) is Windows-only
-  if (isMac) return;
-  const proc = spawn(AUDIO_CAPTURE_EXE, ['gpu-priority', ...pids.map(String), on ? '4' : '2']);
+  if (isMac || !pids.length) return;
+  const proc = spawnHelper(['gpu-priority', ...pids.map(String), on ? '4' : '2']);
+  if (!proc) return;
   let out = '';
   proc.stderr.on('data', d => { out += d; });
   proc.on('close', () => {
     if (on && !out.includes('"class":4')) reportMainError('GPU priority boost failed', null, { out: out.slice(0, 500) });
   });
   proc.on('error', () => {});
+}
+
+// The helper's own messages ("Process loopback activation 0x...") never reached the field before: once
+// each per run, so a PC where the sound or the picture doesn't come shows why
+const reportedHelperErrors = new Set();
+function reportHelperError(what, error, context) {
+  const key = what + ':' + error;
+  if (reportedHelperErrors.has(key) || reportedHelperErrors.size > 30) return;
+  reportedHelperErrors.add(key);
+  reportMainError(what + ': ' + String(error).slice(0, 300), null, context);
 }
 
 ipcMain.handle('set-streaming-priority', (event, on) => {
@@ -873,6 +926,156 @@ function stopAudioCapture() {
     try { proc.kill(); } catch {}
   }
 }
+
+// ======== Direct screen capture (Windows) ========
+// Before Windows 11 24H2 Chromium captures a whole screen with Desktop Duplication, copies every frame
+// to memory and caps itself at half a core: ~32 fps whatever the stream asks for. The helper's
+// screen-capture copies each new picture on the GPU into one of six shared textures; this process imports
+// it (sharedTexture) and sends it to the page, where it arrives as a VideoFrame for the same redraw
+// pipeline a captured track feeds. Nothing leaves the GPU. A texture goes back to the helper once every
+// process let go of it (allReferencesReleased), and the page lets go once the frame was drawn or dropped.
+const osBuild = Number((/^\d+\.\d+\.(\d+)/.exec(os.release()) || [])[1]) || 0;
+const nativeCaptureSupported = process.platform === 'win32' && typeof sharedTexture?.importSharedTexture === 'function';
+const nativeCaptures = new Map();
+let nativeCaptureSeq = 0;
+const clampFps = (fps) => Math.max(1, Math.min(120, Math.round(Number(fps) || 60)));
+
+function nativeCapturePids() {
+  return [...nativeCaptures.values()].map(c => c.proc.pid).filter(Boolean);
+}
+
+ipcMain.handle('get-native-capture', () => ({
+  supported: nativeCaptureSupported,
+  // Chromium is only slow where it can't use Windows Graphics Capture for a whole screen. On 24H2 with
+  // fast capture on, its own capture measured lighter on the game for nearly the same fps.
+  recommended: nativeCaptureSupported && (osBuild < 26100 || !fastCaptureActive),
+  // Development: FS_NATIVE_CAPTURE=1 uses it anyway, FS_NATIVE_PATTERN=1 sends a test card, never the screen
+  forced: nativeCaptureSupported && isDev && process.env.FS_NATIVE_CAPTURE === '1',
+  build: osBuild
+}));
+
+ipcMain.handle('start-native-capture', async (event, { displayId, fps } = {}) => {
+  if (!nativeCaptureSupported) return { error: 'unsupported' };
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return { error: 'not the app window' };
+  const pattern = isDev && process.env.FS_NATIVE_PATTERN === '1';
+  let origin = { x: 0, y: 0 };
+  if (!pattern) {
+    const display = screen.getAllDisplays().find(d => String(d.id) === String(displayId));
+    if (!display) return { error: 'no display ' + displayId };
+    // The helper finds the screen by its corner in physical pixels
+    origin = display.nativeOrigin || screen.dipToScreenPoint({ x: display.bounds.x, y: display.bounds.y });
+  }
+  // Its textures only open on the GPU Chromium draws with: another one (a laptop's other GPU) is refused
+  const gpu = await getActiveGpu();
+  const id = ++nativeCaptureSeq;
+  const proc = spawnHelper(['screen-capture', String(Math.round(origin.x)), String(Math.round(origin.y)), String(clampFps(fps)),
+    String(process.pid), String(gpu.vendorId || 0), String(gpu.deviceId || 0), ...(pattern ? ['pattern'] : [])]);
+  if (!proc) return { error: 'helper blocked' };
+  const cap = { id, proc, wc: event.sender, handles: [], width: 0, height: 0, stopped: false, importFailures: 0 };
+  nativeCaptures.set(id, cap);
+  proc.stdin.on('error', () => {});
+  let stderr = '';
+  proc.stderr.on('data', (d) => { stderr = (stderr + d).slice(-1000); });
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (result.error) {
+        endNativeCapture(cap, null);
+        reportHelperError('Direct capture failed to start', result.error, { pattern });
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(() => settle({ error: 'no answer from the helper' }), 5000);
+    readline.createInterface({ input: proc.stdout }).on('line', (line) => {
+      if (line.startsWith('f ')) { deliverNativeFrame(cap, line); return; }
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.ready) {
+        if (settled) return;
+        cap.width = msg.width;
+        cap.height = msg.height;
+        cap.handles = msg.handles.map((h) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(h)); return b; });
+        // It works for the stream like the app's own processes do
+        if (streamingPriorityOn) setProcessPriority([proc.pid], true);
+        settle({ id, width: msg.width, height: msg.height, pattern: !!msg.pattern });
+      } else if (msg.error) {
+        if (!settled) settle({ error: msg.error });
+        else endNativeCapture(cap, msg.error);
+      }
+    });
+    proc.on('error', (err) => settle({ error: 'helper: ' + err.message }));
+    proc.on('close', (code) => {
+      nativeCaptures.delete(id);
+      if (!settled) settle({ error: 'helper exited ' + code + (stderr ? ': ' + stderr.trim().slice(0, 200) : '') });
+      else endNativeCapture(cap, 'helper exited ' + code);
+    });
+  });
+});
+
+function deliverNativeFrame(cap, line) {
+  const [, slotText, tsText] = line.split(' ');
+  const slot = Number(slotText);
+  const handle = cap.handles[slot];
+  if (!handle) return;
+  if (cap.stopped || cap.wc.isDestroyed()) { freeNativeSlot(cap, slot); return; }
+  let imported;
+  try {
+    imported = sharedTexture.importSharedTexture({
+      textureInfo: { pixelFormat: 'bgra', codedSize: { width: cap.width, height: cap.height }, handle: { ntHandle: handle }, timestamp: Number(tsText) },
+      allReferencesReleased: () => freeNativeSlot(cap, slot)
+    });
+    cap.importFailures = 0;
+  } catch (err) {
+    freeNativeSlot(cap, slot);
+    reportHelperError('Direct capture import failed', err.message);
+    if (++cap.importFailures >= 10) endNativeCapture(cap, 'import failed');
+    return;
+  }
+  sharedTexture.sendSharedTexture({ frame: cap.wc.mainFrame, importedSharedTexture: imported }, cap.id)
+    .catch(() => {})
+    .finally(() => { try { imported.release(); } catch {} });
+}
+
+function freeNativeSlot(cap, slot) {
+  if (cap.proc.exitCode === null) {
+    try { cap.proc.stdin.write(`free ${slot}\n`); } catch {}
+  }
+}
+
+// reason set: it stopped on its own, and the page is told (it captures again or falls back)
+function endNativeCapture(cap, reason) {
+  if (cap.stopped) return;
+  cap.stopped = true;
+  nativeCaptures.delete(cap.id);
+  // On "stop" the helper closes its texture handles in this process, then exits; a stuck one is killed
+  try { cap.proc.stdin.write('stop\n'); } catch {}
+  setTimeout(() => { if (cap.proc.exitCode === null) { try { cap.proc.kill(); } catch {} } }, 3000);
+  if (!reason) return;
+  reportHelperError('Direct capture ended', reason);
+  if (!cap.wc.isDestroyed()) cap.wc.send('native-capture-ended', { id: cap.id, reason });
+}
+
+function stopAllNativeCaptures() {
+  for (const cap of [...nativeCaptures.values()]) endNativeCapture(cap, null);
+}
+
+ipcMain.handle('stop-native-capture', (event, id) => {
+  const cap = nativeCaptures.get(id);
+  if (cap) endNativeCapture(cap, null);
+  return true;
+});
+
+ipcMain.handle('set-native-capture-fps', (event, { id, fps } = {}) => {
+  const cap = nativeCaptures.get(id);
+  if (cap && cap.proc.exitCode === null) {
+    try { cap.proc.stdin.write(`fps ${clampFps(fps)}\n`); } catch {}
+  }
+  return true;
+});
 
 ipcMain.handle('get-server-port', () => {
   return serverInstance?.port || 3030;

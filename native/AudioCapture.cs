@@ -159,29 +159,48 @@ class AudioCapture
         return (IAudioClient)Marshal.GetObjectForIUnknown(ptr);
     }
 
-    // ======== List Sessions ========
-    static void ListAudioSessions()
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int EnumAudioEndpointsDelegate(IntPtr self, int dataFlow, uint stateMask, out IntPtr devices);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int ItemDelegate(IntPtr self, uint index, out IntPtr device);
+
+    // Every playback device in use: speakers, headphones, a monitor's HDMI sound, virtual cables
+    static List<IntPtr> ActiveRenderDevices()
     {
-        CoInitializeEx(IntPtr.Zero, 0);
-        try
+        var devices = new List<IntPtr>();
+        IntPtr enumerator;
+        if (CoCreateInstance(CLSID_MMDeviceEnumerator, IntPtr.Zero, 23, IID_IMMDeviceEnumerator, out enumerator) != 0) return devices;
+        IntPtr collection;
+        if (V<EnumAudioEndpointsDelegate>(enumerator, 3)(enumerator, 0 /* eRender */, 1 /* DEVICE_STATE_ACTIVE */, out collection) == 0)
         {
-            IntPtr device = GetDefaultDevice();
-            IntPtr sessionManager;
-            V<ActivateDelegate>(device, 3)(device, IID_IAudioSessionManager2, 23, IntPtr.Zero, out sessionManager);
+            int count;
+            V<GetCountDelegate>(collection, 3)(collection, out count);
+            for (uint i = 0; i < count; i++)
+            {
+                IntPtr device;
+                if (V<ItemDelegate>(collection, 4)(collection, i, out device) == 0) devices.Add(device);
+            }
+            Marshal.Release(collection);
+        }
+        Marshal.Release(enumerator);
+        return devices;
+    }
 
-            IntPtr sessionEnum;
-            V<GetSessionEnumeratorDelegate>(sessionManager, 5)(sessionManager, out sessionEnum);
-
+    // The programs with sound on one device (pid 0, Windows' own sounds, left out), and whether each is playing
+    static void DeviceSessions(IntPtr device, Dictionary<uint, bool> found)
+    {
+        IntPtr sessionManager;
+        if (V<ActivateDelegate>(device, 3)(device, IID_IAudioSessionManager2, 23, IntPtr.Zero, out sessionManager) != 0) return;
+        IntPtr sessionEnum;
+        if (V<GetSessionEnumeratorDelegate>(sessionManager, 5)(sessionManager, out sessionEnum) == 0)
+        {
             int count;
             V<GetCountDelegate>(sessionEnum, 3)(sessionEnum, out count);
-
-            var sessions = new List<string>();
             Guid iid = IID_IAudioSessionControl2;
-
             for (int i = 0; i < count; i++)
             {
                 IntPtr sc;
-                V<GetSessionDelegate>(sessionEnum, 4)(sessionEnum, i, out sc);
+                if (V<GetSessionDelegate>(sessionEnum, 4)(sessionEnum, i, out sc) != 0) continue;
                 IntPtr sc2;
                 if (V<QueryInterfaceDelegate>(sc, 0)(sc, ref iid, out sc2) == 0)
                 {
@@ -189,22 +208,109 @@ class AudioCapture
                     V<GetProcessIdDelegate>(sc2, 14)(sc2, out pid);
                     int state;
                     V<GetStateDelegate>(sc, 3)(sc, out state);
-                    if (pid != 0)
-                    {
-                        string name = "unknown";
-                        try { name = Process.GetProcessById((int)pid).ProcessName; } catch {}
-                        sessions.Add("{\"pid\":" + pid + ",\"name\":\"" + Esc(name) + "\",\"state\":\"" + (state == 1 ? "active" : "inactive") + "\"}");
-                    }
+                    bool playing;
+                    if (pid != 0) found[pid] = (found.TryGetValue(pid, out playing) && playing) || state == 1;
                     Marshal.Release(sc2);
                 }
                 Marshal.Release(sc);
             }
-            WriteJson("{\"sessions\":[" + string.Join(",", sessions) + "]}");
             Marshal.Release(sessionEnum);
-            Marshal.Release(sessionManager);
+        }
+        Marshal.Release(sessionManager);
+    }
+
+    // The same over every playback device. Only the default one was looked at before, so a game sent to a
+    // monitor's speakers or a second headset didn't show up, and "all of the PC but..." missed it.
+    static Dictionary<uint, bool> AllSessions()
+    {
+        var found = new Dictionary<uint, bool>();
+        foreach (IntPtr device in ActiveRenderDevices())
+        {
+            try { DeviceSessions(device, found); } catch {}
             Marshal.Release(device);
         }
+        return found;
+    }
+
+    // ======== List Sessions ========
+    static void ListAudioSessions()
+    {
+        CoInitializeEx(IntPtr.Zero, 0);
+        try
+        {
+            var sessions = new List<string>();
+            foreach (var s in AllSessions())
+            {
+                string name = "unknown";
+                try { name = Process.GetProcessById((int)s.Key).ProcessName; } catch {}
+                sessions.Add("{\"pid\":" + s.Key + ",\"name\":\"" + Esc(name) + "\",\"state\":\"" + (s.Value ? "active" : "inactive") + "\"}");
+            }
+            WriteJson("{\"sessions\":[" + string.Join(",", sessions) + "]}");
+        }
         finally { CoUninitialize(); }
+    }
+
+    // What every process loopback asks for: 48 kHz stereo float. Windows converts what the programs play
+    // into it, folding surround channels into the two. The default device's own format came as 8 channels
+    // from a 7.1 headset, and the page kept only the front two of them (voices sit in the center channel).
+    static IntPtr StereoFormat()
+    {
+        IntPtr f = Marshal.AllocHGlobal(18);
+        Marshal.WriteInt16(f, 0, 3);          // WAVE_FORMAT_IEEE_FLOAT
+        Marshal.WriteInt16(f, 2, 2);          // channels
+        Marshal.WriteInt32(f, 4, 48000);      // samples per second
+        Marshal.WriteInt32(f, 8, 48000 * 8);  // bytes per second
+        Marshal.WriteInt16(f, 12, 8);         // block align
+        Marshal.WriteInt16(f, 14, 32);        // bits per sample
+        Marshal.WriteInt16(f, 16, 0);
+        return f;
+    }
+    const uint CONVERT_FLAGS = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    // Programs that take other programs' sound and play it again on another device (mixers, voice and
+    // speaker effects). Everything else on the PC already comes with its own sound, so theirs would be
+    // heard twice, and through Krisp or NVIDIA Broadcast the call friends are in would come back to them.
+    static readonly string[] RELAYS = { "voicemeeter", "steelseriessonar", "wavelink", "nvidia broadcast", "krisp", "fxsound", "boom3d" };
+    static bool IsRelay(string exeName)
+    {
+        string n = (exeName ?? "").ToLowerInvariant();
+        foreach (string r in RELAYS) if (n.StartsWith(r)) return true;
+        return false;
+    }
+
+    static Dictionary<uint, PROCESSENTRY32W> ProcessTable()
+    {
+        var byPid = new Dictionary<uint, PROCESSENTRY32W>();
+        IntPtr snap = CreateToolhelp32Snapshot(0x2 /* TH32CS_SNAPPROCESS */, 0);
+        var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W)) };
+        if (Process32FirstW(snap, ref entry))
+        {
+            do { byPid[entry.th32ProcessID] = entry; } while (Process32NextW(snap, ref entry));
+        }
+        CloseHandle(snap);
+        return byPid;
+    }
+
+    static List<uint> RelayPids()
+    {
+        var pids = new List<uint>();
+        foreach (var p in ProcessTable().Values) if (IsRelay(p.szExeFile)) pids.Add(p.th32ProcessID);
+        return pids;
+    }
+
+    // ======== All of the PC but some programs, on every playback device ========
+    // The default device's loopback only hears what plays there: a game sent to a monitor's speakers or a
+    // second headset, or a default device changed while live, came out silent (a friend with two
+    // monitors). A process loopback that leaves out one program tree hears every program on every device.
+    // With a relay running, or more than one program to leave out, each program is captured on its own and
+    // mixed instead (see CaptureSystemExceptMany). Windows before 10 2004 has no process loopback: there
+    // "everything" falls back to the default device's loopback.
+    static void CaptureAllBut(uint[] roots, string mode, bool fallBackToDefaultDevice)
+    {
+        var leaveOut = new List<uint>(roots);
+        leaveOut.AddRange(RelayPids());
+        if (leaveOut.Count > 1) { CaptureSystemExceptMany(leaveOut.ToArray(), mode); return; }
+        if (!CaptureProcessAudio(roots[0], true, mode, fallBackToDefaultDevice) && fallBackToDefaultDevice) CaptureSystemAudio();
     }
 
     // ======== System Audio Loopback ========
@@ -242,91 +348,36 @@ class AudioCapture
     // ======== Process Audio Loopback ========
     // exclude=false: only this process tree's sound. exclude=true: everything the PC plays except this
     // process tree ("all of the PC but Discord"), which Windows does in the same loopback mode.
-    static void CaptureProcessAudio(uint targetPid, bool exclude)
+    // quiet: a failure to start returns false without reporting it, for a caller with another way to try.
+    static bool CaptureProcessAudio(uint targetPid, bool exclude, string mode = "process", bool quiet = false)
     {
         CoInitializeEx(IntPtr.Zero, 0);
         try
         {
-            // Build AUDIOCLIENT_ACTIVATION_PARAMS
-            // Layout: [int ActivationType=1][uint PID][int Mode=0] = 12 bytes
-            IntPtr paramsPtr = Marshal.AllocHGlobal(12);
-            Marshal.WriteInt32(paramsPtr, 0, 1);  // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
-            Marshal.WriteInt32(paramsPtr, 4, (int)targetPid);
-            Marshal.WriteInt32(paramsPtr, 8, exclude ? 1 : 0);  // PROCESS_LOOPBACK_MODE_EXCLUDE / INCLUDE_TARGET_PROCESS_TREE
-
-            // Build PROPVARIANT VT_BLOB (24 bytes on x64)
-            IntPtr propVarPtr = Marshal.AllocHGlobal(24);
-            for (int i = 0; i < 24; i++) Marshal.WriteByte(propVarPtr, i, 0);
-            Marshal.WriteInt16(propVarPtr, 0, 0x0041); // VT_BLOB
-            Marshal.WriteInt32(propVarPtr, 8, 12);      // blob.cbSize
-            Marshal.WriteIntPtr(propVarPtr, 16, paramsPtr); // blob.pBlobData
-
-            var handler = new ActivationHandler();
-            var pin = GCHandle.Alloc(handler);
-            IntPtr handlerPtr = Marshal.GetComInterfaceForObject(handler, typeof(IActivateAudioInterfaceCompletionHandler));
-
-            IntPtr asyncOp;
-            int hr = ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IID_IAudioClient, propVarPtr, handlerPtr, out asyncOp);
-
-            if (hr != 0)
-            {
-                Marshal.Release(handlerPtr); pin.Free();
-                Marshal.FreeHGlobal(paramsPtr); Marshal.FreeHGlobal(propVarPtr);
-                WriteJson("{\"error\":\"ActivateAudioInterfaceAsync failed: 0x" + hr.ToString("X8") + "\"}");
-                return;
-            }
-
-            if (!handler.CompletionEvent.WaitOne(10000))
-            {
-                Marshal.Release(handlerPtr); pin.Free();
-                WriteJson("{\"error\":\"Activation timed out\"}");
-                return;
-            }
-            Marshal.Release(handlerPtr);
-
-            if (handler.HResult != 0 || handler.AudioClientPtr == IntPtr.Zero)
-            {
-                pin.Free();
-                WriteJson("{\"error\":\"Process loopback result: 0x" + handler.HResult.ToString("X8") + "\"}");
-                return;
-            }
-
-            // QI for IAudioClient and wrap in managed interface
-            Guid iidAC = IID_IAudioClient;
-            IntPtr acPtr;
-            hr = Marshal.QueryInterface(handler.AudioClientPtr, ref iidAC, out acPtr);
-            Marshal.Release(handler.AudioClientPtr);
-            pin.Free();
-            if (hr != 0) { WriteJson("{\"error\":\"QI IAudioClient: 0x" + hr.ToString("X8") + "\"}"); return; }
-
-            IAudioClient ac = (IAudioClient)Marshal.GetObjectForIUnknown(acPtr);
-            Marshal.Release(acPtr);
-
-            // Get format from system device (process loopback doesn't support GetMixFormat)
-            IntPtr sysDevice = GetDefaultDevice();
-            IAudioClient sysAc = ActivateAudioClientOnDevice(sysDevice);
-            IntPtr formatPtr;
-            sysAc.GetMixFormat(out formatPtr);
-            var fmt = Marshal.PtrToStructure<WAVEFORMATEX>(formatPtr);
-            Marshal.ReleaseComObject(sysAc);
-            Marshal.Release(sysDevice);
-
+            IntPtr formatPtr = StereoFormat();
+            string error;
             AutoResetEvent evt;
-            hr = InitializeClient(ac, formatPtr, out evt);
-            if (hr != 0) { WriteJson("{\"error\":\"Initialize failed: 0x" + hr.ToString("X8") + "\"}"); return; }
+            IAudioClient ac = OpenProcessLoopback(targetPid, exclude, formatPtr, out evt, out error);
+            if (ac == null)
+            {
+                if (!quiet) WriteJson("{\"error\":\"Process loopback " + Esc(error) + "\"}");
+                return false;
+            }
 
             IntPtr ccPtr;
             ac.GetService(IID_IAudioCaptureClient, out ccPtr);
             var cc = (IAudioCaptureClient)Marshal.GetObjectForIUnknown(ccPtr);
+            int hr = ac.Start();
+            if (hr != 0)
+            {
+                if (!quiet) WriteJson("{\"error\":\"Process loopback start 0x" + hr.ToString("X8") + "\"}");
+                return false;
+            }
 
-            ac.Start();
-
-            WriteJson("{\"started\":true,\"sampleRate\":" + fmt.nSamplesPerSec + ",\"channels\":" + fmt.nChannels + ",\"bitsPerSample\":" + fmt.wBitsPerSample + ",\"mode\":\"process\",\"pid\":" + targetPid + "}");
-
-            CaptureLoop(cc, fmt, evt);
+            WriteJson("{\"started\":true,\"sampleRate\":48000,\"channels\":2,\"bitsPerSample\":32,\"mode\":\"" + mode + "\",\"pid\":" + targetPid + "}");
+            CaptureLoop(cc, Marshal.PtrToStructure<WAVEFORMATEX>(formatPtr), evt);
             ac.Stop();
-            Marshal.FreeHGlobal(paramsPtr);
-            Marshal.FreeHGlobal(propVarPtr);
+            return true;
         }
         finally { CoUninitialize(); }
     }
@@ -394,48 +445,16 @@ class AudioCapture
         }
     }
 
-    // Every process playing on the default output right now (pid 0, Windows' own sounds, left out)
+    // Every program with sound on any playback device right now (pid 0, Windows' own sounds, left out)
     static List<uint> SessionPids()
     {
-        var pids = new List<uint>();
-        IntPtr device = GetDefaultDevice();
-        IntPtr sessionManager;
-        V<ActivateDelegate>(device, 3)(device, IID_IAudioSessionManager2, 23, IntPtr.Zero, out sessionManager);
-        IntPtr sessionEnum;
-        V<GetSessionEnumeratorDelegate>(sessionManager, 5)(sessionManager, out sessionEnum);
-        int count;
-        V<GetCountDelegate>(sessionEnum, 3)(sessionEnum, out count);
-        Guid iid = IID_IAudioSessionControl2;
-        for (int i = 0; i < count; i++)
-        {
-            IntPtr sc;
-            V<GetSessionDelegate>(sessionEnum, 4)(sessionEnum, i, out sc);
-            IntPtr sc2;
-            if (V<QueryInterfaceDelegate>(sc, 0)(sc, ref iid, out sc2) == 0)
-            {
-                uint pid;
-                V<GetProcessIdDelegate>(sc2, 14)(sc2, out pid);
-                if (pid != 0 && !pids.Contains(pid)) pids.Add(pid);
-                Marshal.Release(sc2);
-            }
-            Marshal.Release(sc);
-        }
-        Marshal.Release(sessionEnum);
-        Marshal.Release(sessionManager);
-        Marshal.Release(device);
-        return pids;
+        return new List<uint>(AllSessions().Keys);
     }
 
-    static Dictionary<uint, uint> ParentMap()
+    static Dictionary<uint, uint> ParentMap(Dictionary<uint, PROCESSENTRY32W> table)
     {
         var parents = new Dictionary<uint, uint>();
-        IntPtr snap = CreateToolhelp32Snapshot(0x2 /* TH32CS_SNAPPROCESS */, 0);
-        var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W)) };
-        if (Process32FirstW(snap, ref entry))
-        {
-            do { parents[entry.th32ProcessID] = entry.th32ParentProcessID; } while (Process32NextW(snap, ref entry));
-        }
-        CloseHandle(snap);
+        foreach (var p in table.Values) parents[p.th32ProcessID] = p.th32ParentProcessID;
         return parents;
     }
 
@@ -454,9 +473,10 @@ class AudioCapture
     }
 
     // A process loopback on one process tree (include) or on everything but it (exclude)
-    static IAudioClient OpenProcessLoopback(uint pid, bool exclude, IntPtr formatPtr, out string error)
+    static IAudioClient OpenProcessLoopback(uint pid, bool exclude, IntPtr formatPtr, out AutoResetEvent evt, out string error)
     {
         error = null;
+        evt = null;
         IntPtr paramsPtr = Marshal.AllocHGlobal(12);
         IntPtr propVarPtr = Marshal.AllocHGlobal(24);
         try
@@ -484,8 +504,7 @@ class AudioCapture
             if (hr != 0) { error = "QI 0x" + hr.ToString("X8"); return null; }
             var ac = (IAudioClient)Marshal.GetObjectForIUnknown(acPtr);
             Marshal.Release(acPtr);
-            AutoResetEvent ignored;
-            hr = InitializeClient(ac, formatPtr, out ignored);
+            hr = InitializeClient(ac, formatPtr, out evt, CONVERT_FLAGS);
             if (hr != 0) { error = "init 0x" + hr.ToString("X8"); return null; }
             return ac;
         }
@@ -502,7 +521,8 @@ class AudioCapture
         try
         {
             string error;
-            IAudioClient ac = OpenProcessLoopback(src.Pid, false, formatPtr, out error);
+            AutoResetEvent ignored;
+            IAudioClient ac = OpenProcessLoopback(src.Pid, false, formatPtr, out ignored, out error);
             if (ac == null) { src.Alive = false; return; }
             IntPtr ccPtr;
             ac.GetService(IID_IAudioCaptureClient, out ccPtr);
@@ -537,24 +557,17 @@ class AudioCapture
         }
     }
 
-    static void CaptureSystemExceptMany(uint[] roots)
+    static void CaptureSystemExceptMany(uint[] roots, string mode = "system-except")
     {
         CoInitializeEx(IntPtr.Zero, 0);
         try
         {
-            IntPtr device = GetDefaultDevice();
-            IAudioClient sysAc = ActivateAudioClientOnDevice(device);
-            IntPtr formatPtr;
-            sysAc.GetMixFormat(out formatPtr);
-            var fmt = Marshal.PtrToStructure<WAVEFORMATEX>(formatPtr);
-            Marshal.ReleaseComObject(sysAc);
-            Marshal.Release(device);
-            if (fmt.wBitsPerSample != 32) { WriteJson("{\"error\":\"unsupported mix format: " + fmt.wBitsPerSample + " bits\"}"); return; }
-            int rate = (int)fmt.nSamplesPerSec, ch = fmt.nChannels;
+            IntPtr formatPtr = StereoFormat();
+            const int rate = 48000, ch = 2;
 
             capturing = true;
             timeBeginPeriod(1);
-            WriteJson("{\"started\":true,\"sampleRate\":" + rate + ",\"channels\":" + ch + ",\"bitsPerSample\":32,\"mode\":\"system-except\",\"excluded\":" + roots.Length + "}");
+            WriteJson("{\"started\":true,\"sampleRate\":" + rate + ",\"channels\":" + ch + ",\"bitsPerSample\":32,\"mode\":\"" + mode + "\",\"excluded\":" + roots.Length + "}");
 
             var sources = new List<MixSource>();
             var binaryOut = Console.OpenStandardOutput();
@@ -575,12 +588,14 @@ class AudioCapture
                     sources.RemoveAll(s => !s.Alive);
                     try
                     {
-                        var parents = ParentMap();
+                        var table = ProcessTable();
+                        var parents = ParentMap(table);
                         foreach (uint pid in SessionPids())
                         {
                             // Left out: the excluded programs and anything running under them...
-                            bool excluded = false;
-                            foreach (uint r in roots) if (IsAncestorOrSelf(parents, r, pid)) { excluded = true; break; }
+                            PROCESSENTRY32W entry;
+                            bool excluded = table.TryGetValue(pid, out entry) && IsRelay(entry.szExeFile);
+                            if (!excluded) foreach (uint r in roots) if (IsAncestorOrSelf(parents, r, pid)) { excluded = true; break; }
                             // ...and anything with one of them under it, since a tree is captured whole
                             if (!excluded) foreach (uint r in roots) if (IsAncestorOrSelf(parents, pid, r)) { excluded = true; break; }
                             if (excluded) continue;
@@ -632,17 +647,17 @@ class AudioCapture
     }
 
     // Event-driven when supported; falls back to polling if the event flag is rejected
-    static int InitializeClient(IAudioClient ac, IntPtr formatPtr, out AutoResetEvent evt)
+    static int InitializeClient(IAudioClient ac, IntPtr formatPtr, out AutoResetEvent evt, uint extraFlags = 0)
     {
         evt = null;
-        int hr = ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, formatPtr, IntPtr.Zero);
+        int hr = ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | extraFlags, 200000, 0, formatPtr, IntPtr.Zero);
         if (hr == 0)
         {
             var e = new AutoResetEvent(false);
             if (ac.SetEventHandle(e.SafeWaitHandle.DangerousGetHandle()) == 0) evt = e;
             return 0;
         }
-        return ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK, 200000, 0, formatPtr, IntPtr.Zero);
+        return ac.Initialize(0, AUDCLNT_STREAMFLAGS_LOOPBACK | extraFlags, 200000, 0, formatPtr, IntPtr.Zero);
     }
 
     // ======== Capture Loop ========
@@ -892,9 +907,374 @@ class AudioCapture
         return sb.ToString();
     }
 
+    // ======== Whole-screen capture on the GPU ========
+    // Chromium captures a whole screen with Desktop Duplication too, but copies every frame to memory and
+    // limits itself to half a core: ~32 fps on Windows before 11 24H2. Here each new picture of the screen is
+    // copied on the GPU into one of a few shared textures, which the app's main process imports (Electron's
+    // sharedTexture) and hands to the page as video frames: nothing leaves the GPU. The mouse isn't in the
+    // picture (Desktop Duplication keeps it apart), and windows excluded from capture stay out.
+    //   screen-capture <left> <top> <fps> <app pid> <GPU vendor id> <GPU device id> [pattern]
+    // The screen is the one whose top-left corner (physical pixels) is <left>,<top>. Its GPU must be the
+    // one Chromium draws with (vendor and device id, 0 0 to skip the check): another GPU's textures can't
+    // be opened there. "pattern" draws a moving orange card instead, for automated tests that must never
+    // take the real screen. Lines on stdout: {"ready":...} with the handles (valid in the app's process),
+    // then "f <slot> <timestamp in us>" per frame, and {"error":...} if it has to stop on its own.
+    // stdin: "free <slot>" once the app is done with a frame, "fps <n>", "stop" (or closing it).
+    static class ScreenCapture
+    {
+        [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1([MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IntPtr factory);
+        [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr levels, uint numLevels, uint sdkVersion, out IntPtr device, out int level, out IntPtr context);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool DuplicateHandle(IntPtr srcProcess, IntPtr src, IntPtr dstProcess, out IntPtr dst, uint access, bool inherit, uint options);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int QIFn(IntPtr self, ref Guid iid, out IntPtr obj);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint ReleaseFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int IndexFn(IntPtr self, uint index, out IntPtr obj);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int DescFn(IntPtr self, IntPtr desc);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void DescVoidFn(IntPtr self, IntPtr desc);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int DuplicateOutputFn(IntPtr self, IntPtr device, out IntPtr duplication);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int AcquireFn(IntPtr self, uint timeoutMs, IntPtr info, out IntPtr resource);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ReleaseFrameFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateFn(IntPtr self, IntPtr desc, IntPtr init, out IntPtr obj);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateViewFn(IntPtr self, IntPtr resource, IntPtr desc, out IntPtr view);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateQueryFn(IntPtr self, IntPtr desc, out IntPtr query);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int SharedHandleFn(IntPtr self, IntPtr attributes, uint access, IntPtr name, out IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void CopyFn(IntPtr self, IntPtr dst, IntPtr src);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void ClearFn(IntPtr self, IntPtr view, float[] color);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void AsyncFn(IntPtr self, IntPtr async);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetDataFn(IntPtr self, IntPtr async, IntPtr data, uint size, uint flags);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void FlushFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnqueueSetEventFn(IntPtr self, IntPtr evt);
+
+        static T Fn<T>(IntPtr obj, int slot) where T : class
+        {
+            return Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), slot * IntPtr.Size));
+        }
+        static void Rel(IntPtr p) { if (p != IntPtr.Zero) Fn<ReleaseFn>(p, 2)(p); }
+        static IntPtr QI(IntPtr p, Guid iid) { IntPtr o; return Fn<QIFn>(p, 0)(p, ref iid, out o) == 0 ? o : IntPtr.Zero; }
+
+        static readonly Guid IID_IDXGIFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        static readonly Guid IID_IDXGIOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
+        static readonly Guid IID_IDXGIResource1 = new Guid("30961379-4609-4a41-998e-54fe567ee0c1");
+        static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+        static readonly Guid IID_IDXGIDevice2 = new Guid("05008617-fbfd-4051-a790-144884b4f6a9");
+        const int WAIT_TIMEOUT = unchecked((int)0x887A0027), ACCESS_LOST = unchecked((int)0x887A0026);
+        const int SLOTS = 6;
+
+        static readonly object gate = new object();
+        static readonly bool[] busy = new bool[SLOTS];
+        static int nextSlot;
+        static volatile bool running = true;
+        static volatile int fps = 60;
+        static readonly ManualResetEvent stopAsked = new ManualResetEvent(false);
+        static StreamWriter output;
+        static long acquired, delivered, early, noSlot, lost, repeated, waitUsTotal;
+        // Pacing: the timestamp the next frame gets, and the last frame sent
+        static long due;
+        static int lastSlot = -1;
+        static long lastEmitUs;
+
+        static void Say(string line) { lock (output) output.WriteLine(line); }
+        static long NowUs() { return Stopwatch.GetTimestamp() * 1000000 / Stopwatch.Frequency; }
+
+        static void Emit(int slot)
+        {
+            long interval = 1000000 / fps;
+            long now = NowUs();
+            if (due == 0) due = now;
+            // Timestamps at least a frame apart, so the app's fps limit keeps every frame sent
+            long ts = due;
+            due = Math.Max(due + interval, now + interval / 2);
+            delivered++;
+            lastSlot = slot;
+            lastEmitUs = now;
+            Say("f " + slot + " " + ts);
+        }
+
+        // A still screen sends no new pictures: the last one goes again once a second, so someone who joins
+        // (or a viewer asking for a full picture) gets one. Its texture still holds it: slots are reused in turn.
+        static void RepeatIfStill()
+        {
+            if (lastSlot < 0 || NowUs() - lastEmitUs < 1000000) return;
+            lock (gate)
+            {
+                if (busy[lastSlot]) return;
+                busy[lastSlot] = true;
+            }
+            repeated++;
+            Emit(lastSlot);
+        }
+
+        static int TakeSlot()
+        {
+            lock (gate)
+            {
+                for (int k = 0; k < SLOTS; k++)
+                {
+                    int s = (nextSlot + k) % SLOTS;
+                    if (!busy[s]) { busy[s] = true; nextSlot = (s + 1) % SLOTS; return s; }
+                }
+            }
+            return -1;
+        }
+
+        static void ReadCommands()
+        {
+            try
+            {
+                string line;
+                while ((line = Console.In.ReadLine()) != null)
+                {
+                    line = line.Trim();
+                    int n;
+                    if (line.StartsWith("free ") && int.TryParse(line.Substring(5), out n) && n >= 0 && n < SLOTS) { lock (gate) busy[n] = false; }
+                    else if (line.StartsWith("fps ") && int.TryParse(line.Substring(4), out n)) fps = Math.Max(1, Math.Min(120, n));
+                    else if (line == "stop") break;
+                }
+            }
+            catch {}
+            running = false;
+            stopAsked.Set();
+        }
+
+        public static void Run(string[] args)
+        {
+            output = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+            var thread = new Thread(ReadCommands);
+            thread.IsBackground = true;
+            thread.Start();
+            IntPtr appProcess = IntPtr.Zero;
+            var appHandles = new List<IntPtr>();
+            string error;
+            try
+            {
+                fps = Math.Max(1, Math.Min(120, int.Parse(args[3])));
+                error = Capture(int.Parse(args[1]), int.Parse(args[2]), uint.Parse(args[4]), uint.Parse(args[5]), uint.Parse(args[6]),
+                    args.Length > 7 && args[7] == "pattern", ref appProcess, appHandles);
+            }
+            catch (Exception ex) { error = ex.GetType().Name + ": " + ex.Message; }
+            if (error != null)
+            {
+                Say("{\"error\":\"" + Esc(error) + "\"}");
+                // The app stops taking frames when it reads that and answers "stop": only then are its copies closed
+                stopAsked.WaitOne(5000);
+            }
+            if (appProcess != IntPtr.Zero)
+            {
+                foreach (IntPtr h in appHandles) { IntPtr ignored; DuplicateHandle(appProcess, h, IntPtr.Zero, out ignored, 0, false, 1 /* DUPLICATE_CLOSE_SOURCE */); }
+                CloseHandle(appProcess);
+            }
+            Say("{\"stats\":true,\"acquired\":" + acquired + ",\"delivered\":" + delivered + ",\"early\":" + early + ",\"noSlot\":" + noSlot +
+                ",\"lost\":" + lost + ",\"repeated\":" + repeated + ",\"waitAvgUs\":" + (delivered > 0 ? waitUsTotal / delivered : 0) + "}");
+        }
+
+        // Returns why it stopped on its own, or null when it was asked to stop
+        static string Capture(int left, int top, uint appPid, uint wantVendor, uint wantDevice, bool pattern, ref IntPtr appProcess, List<IntPtr> appHandles)
+        {
+            // Physical pixels, the same as the app's display origin
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4) /* PER_MONITOR_AWARE_V2 */); } catch {}
+            IntPtr factory;
+            int hr = CreateDXGIFactory1(IID_IDXGIFactory1, out factory);
+            if (hr != 0) return "factory 0x" + hr.ToString("X8");
+
+            IntPtr adapter = IntPtr.Zero, output1 = IntPtr.Zero, first = IntPtr.Zero;
+            IntPtr adapterDesc = Marshal.AllocHGlobal(320), outputDesc = Marshal.AllocHGlobal(96);
+            uint vendor = 0, device = 0, firstVendor = 0, firstDevice = 0;
+            string outputName = "";
+            for (uint a = 0; adapter == IntPtr.Zero; a++)
+            {
+                IntPtr ad;
+                if (Fn<IndexFn>(factory, 12)(factory, a, out ad) != 0) break; // EnumAdapters1
+                Fn<DescFn>(ad, 10)(ad, adapterDesc); // GetDesc1: VendorId at 256, DeviceId at 260
+                uint v = (uint)Marshal.ReadInt32(adapterDesc, 256), d = (uint)Marshal.ReadInt32(adapterDesc, 260);
+                if (pattern)
+                {
+                    // The GPU Chromium draws with, else the first one
+                    if (v == wantVendor && d == wantDevice) { adapter = ad; vendor = v; device = d; break; }
+                    if (first == IntPtr.Zero) { first = ad; firstVendor = v; firstDevice = d; } else Rel(ad);
+                    continue;
+                }
+                for (uint o = 0; ; o++)
+                {
+                    IntPtr op;
+                    if (Fn<IndexFn>(ad, 7)(ad, o, out op) != 0) break; // EnumOutputs
+                    Fn<DescFn>(op, 7)(op, outputDesc);
+                    bool attached = Marshal.ReadInt32(outputDesc, 80) != 0;
+                    if (attached && Marshal.ReadInt32(outputDesc, 64) == left && Marshal.ReadInt32(outputDesc, 68) == top)
+                    {
+                        output1 = QI(op, IID_IDXGIOutput1);
+                        outputName = Marshal.PtrToStringUni(outputDesc) ?? "";
+                        adapter = ad; vendor = v; device = d;
+                        Rel(op);
+                        break;
+                    }
+                    Rel(op);
+                }
+                if (adapter != ad) Rel(ad);
+            }
+            if (pattern && adapter == IntPtr.Zero) { adapter = first; vendor = firstVendor; device = firstDevice; first = IntPtr.Zero; }
+            Rel(first);
+            if (adapter == IntPtr.Zero) return pattern ? "no GPU" : "no screen at " + left + "," + top;
+            if (!pattern && output1 == IntPtr.Zero) return "no IDXGIOutput1";
+            // Chromium draws with another GPU (a laptop's screen on its integrated GPU, the game on the other)
+            if (!pattern && wantVendor != 0 && (vendor != wantVendor || device != wantDevice)) return "other GPU";
+
+            IntPtr dev, ctx;
+            int level;
+            hr = D3D11CreateDevice(adapter, 0 /* UNKNOWN: this adapter */, IntPtr.Zero, 0x20 /* BGRA_SUPPORT */, IntPtr.Zero, 0, 7, out dev, out level, out ctx);
+            if (hr != 0) return "device 0x" + hr.ToString("X8");
+
+            int width = 1280, height = 720;
+            IntPtr dupl = IntPtr.Zero;
+            IntPtr duplDesc = Marshal.AllocHGlobal(36);
+            if (!pattern)
+            {
+                hr = Fn<DuplicateOutputFn>(output1, 22)(output1, dev, out dupl);
+                if (hr != 0) return "duplicate 0x" + hr.ToString("X8");
+                Fn<DescVoidFn>(dupl, 7)(dupl, duplDesc);
+                width = Marshal.ReadInt32(duplDesc, 0); height = Marshal.ReadInt32(duplDesc, 4);
+                int format = Marshal.ReadInt32(duplDesc, 16), rotation = Marshal.ReadInt32(duplDesc, 28), inMemory = Marshal.ReadInt32(duplDesc, 32);
+                if (rotation > 1) return "rotated screen";
+                if (format != 87 /* B8G8R8A8_UNORM */) return "format " + format;
+                if (inMemory != 0) return "picture in system memory";
+            }
+
+            // The shared textures, their handles put straight into the app's process
+            appProcess = OpenProcess(0x40 /* PROCESS_DUP_HANDLE */, false, appPid);
+            if (appProcess == IntPtr.Zero) return "open app process " + Marshal.GetLastWin32Error();
+            IntPtr texDesc = Marshal.AllocHGlobal(44);
+            Marshal.Copy(new[] { width, height, 1, 1, 87, 1, 0, 0 /* DEFAULT */, 0x28 /* SHADER_RESOURCE | RENDER_TARGET */, 0, 0x2 | 0x800 /* SHARED | SHARED_NTHANDLE */ }, 0, texDesc, 11);
+            var tex = new IntPtr[SLOTS];
+            var views = new IntPtr[SLOTS];
+            for (int i = 0; i < SLOTS; i++)
+            {
+                hr = Fn<CreateFn>(dev, 5)(dev, texDesc, IntPtr.Zero, out tex[i]); // CreateTexture2D
+                if (hr != 0) return "texture 0x" + hr.ToString("X8");
+                IntPtr res1 = QI(tex[i], IID_IDXGIResource1);
+                if (res1 == IntPtr.Zero) return "no IDXGIResource1";
+                IntPtr own;
+                hr = Fn<SharedHandleFn>(res1, 13)(res1, IntPtr.Zero, 0x80000001 /* READ | WRITE */, IntPtr.Zero, out own);
+                Rel(res1);
+                if (hr != 0) return "shared handle 0x" + hr.ToString("X8");
+                IntPtr theirs;
+                bool ok = DuplicateHandle(GetCurrentProcess(), own, appProcess, out theirs, 0, false, 2 /* SAME_ACCESS */);
+                int err = Marshal.GetLastWin32Error();
+                CloseHandle(own);
+                if (!ok) return "handle to app " + err;
+                appHandles.Add(theirs);
+                if (pattern && Fn<CreateViewFn>(dev, 9)(dev, tex[i], IntPtr.Zero, out views[i]) != 0) return "render target";
+            }
+
+            // The GPU sets this event once a copy is done (IDXGIDevice2::EnqueueSetEvent): waiting costs no CPU
+            IntPtr dxgiDevice2 = QI(dev, IID_IDXGIDevice2);
+            var enqueueSetEvent = dxgiDevice2 != IntPtr.Zero ? Fn<EnqueueSetEventFn>(dxgiDevice2, 16) : null;
+            var done = new AutoResetEvent(false);
+            IntPtr doneHandle = done.SafeWaitHandle.DangerousGetHandle();
+            IntPtr queryDesc = Marshal.AllocHGlobal(8);
+            Marshal.WriteInt64(queryDesc, 0, 0); // D3D11_QUERY_EVENT
+            IntPtr query;
+            Fn<CreateQueryFn>(dev, 24)(dev, queryDesc, out query);
+            var end = Fn<AsyncFn>(ctx, 28);
+            var getData = Fn<GetDataFn>(ctx, 29);
+            var copy = Fn<CopyFn>(ctx, 47);
+            var clear = Fn<ClearFn>(ctx, 50);
+            var flush = Fn<FlushFn>(ctx, 111);
+            Action waitGpu = () =>
+            {
+                long t0 = NowUs();
+                if (enqueueSetEvent != null && enqueueSetEvent(dxgiDevice2, doneHandle) == 0) done.WaitOne(200);
+                else
+                {
+                    end(ctx, query);
+                    flush(ctx);
+                    while (getData(ctx, query, IntPtr.Zero, 0, 0) == 1 && NowUs() - t0 < 200000) Thread.Sleep(1);
+                }
+                waitUsTotal += NowUs() - t0;
+            };
+
+            var handleList = new List<string>();
+            foreach (IntPtr h in appHandles) handleList.Add(h.ToInt64().ToString());
+            Say("{\"ready\":true,\"width\":" + width + ",\"height\":" + height + ",\"vendorId\":" + vendor + ",\"deviceId\":" + device +
+                ",\"output\":\"" + Esc(outputName) + "\",\"pattern\":" + (pattern ? "true" : "false") + ",\"handles\":[" + string.Join(",", handleList) + "]}");
+
+            timeBeginPeriod(1);
+            IntPtr info = Marshal.AllocHGlobal(48);
+            bool held = false;
+            // The first picture after (re)starting the duplication goes out whether or not it changed
+            bool fresh = true;
+            var acquire = dupl != IntPtr.Zero ? Fn<AcquireFn>(dupl, 8) : null;
+            var releaseFrame = dupl != IntPtr.Zero ? Fn<ReleaseFrameFn>(dupl, 14) : null;
+            while (running)
+            {
+                long interval = 1000000 / fps, slack = interval * 15 / 100;
+                IntPtr desktop = IntPtr.Zero;
+                if (pattern)
+                {
+                    if (due != 0 && NowUs() < due - slack) { Thread.Sleep(1); continue; }
+                }
+                else
+                {
+                    if (held) { releaseFrame(dupl); held = false; }
+                    IntPtr resource;
+                    hr = acquire(dupl, 100, info, out resource);
+                    if (hr == WAIT_TIMEOUT) { RepeatIfStill(); continue; }
+                    if (hr == ACCESS_LOST)
+                    {
+                        // A resolution change, a UAC prompt, a game switching to fullscreen: duplicate again
+                        lost++;
+                        Rel(dupl);
+                        dupl = IntPtr.Zero;
+                        long giveUp = NowUs() + 20000000;
+                        while (running && dupl == IntPtr.Zero && NowUs() < giveUp)
+                        {
+                            Thread.Sleep(100);
+                            if (Fn<DuplicateOutputFn>(output1, 22)(output1, dev, out dupl) != 0) dupl = IntPtr.Zero;
+                        }
+                        if (!running) return null;
+                        if (dupl == IntPtr.Zero) return "screen lost";
+                        Fn<DescVoidFn>(dupl, 7)(dupl, duplDesc);
+                        // A new size needs new textures: the app starts over with a new capture
+                        if (Marshal.ReadInt32(duplDesc, 0) != width || Marshal.ReadInt32(duplDesc, 4) != height) return "size changed";
+                        acquire = Fn<AcquireFn>(dupl, 8);
+                        releaseFrame = Fn<ReleaseFrameFn>(dupl, 14);
+                        fresh = true;
+                        continue;
+                    }
+                    if (hr != 0) return "acquire 0x" + hr.ToString("X8");
+                    held = true;
+                    acquired++;
+                    // Only the mouse moved: nothing new in the picture
+                    if (Marshal.ReadInt64(info, 0) == 0 && !fresh) { Rel(resource); RepeatIfStill(); continue; }
+                    fresh = false;
+                    desktop = QI(resource, IID_ID3D11Texture2D);
+                    Rel(resource);
+                    if (desktop == IntPtr.Zero) continue;
+                    // Early (a game drawing faster than the stream's fps): this picture waits until it's due rather
+                    // than being dropped, so the last change before a still screen is never lost
+                    long now0 = NowUs();
+                    if (due != 0 && now0 < due - slack)
+                    {
+                        early++;
+                        Thread.Sleep((int)Math.Min(50, (due - slack - now0 + 999) / 1000));
+                    }
+                }
+                int slot = TakeSlot();
+                if (slot < 0) { noSlot++; Rel(desktop); if (pattern) Thread.Sleep(2); continue; }
+                if (pattern) clear(ctx, views[slot], new[] { 1f, 0.45f + 0.1f * (float)Math.Sin(delivered * 0.2), 0f, 1f });
+                else { copy(ctx, tex[slot], desktop); Rel(desktop); }
+                waitGpu();
+                Emit(slot);
+            }
+            if (held && dupl != IntPtr.Zero) releaseFrame(dupl);
+            return null;
+        }
+    }
+
     static void Main(string[] args)
     {
-        if (args.Length == 0) { Console.Error.WriteLine("Usage: AudioCapture.exe list | capture <pid> | capture-exclude <pid> | capture-system | proc-root <exe>"); Environment.Exit(1); }
+        if (args.Length == 0) { Console.Error.WriteLine("Usage: AudioCapture.exe list | capture <pid> | capture-all <own pid> | capture-exclude <pid> | capture-exclude-many <pid,pid> | capture-system | screen-capture ... | proc-root <exe>"); Environment.Exit(1); }
 
         try
         {
@@ -905,6 +1285,7 @@ class AudioCapture
             if (args[0] == "proc-root" && args.Length > 1) { ProcessRoot(args[1]); return; }
             if (args[0] == "title-root" && args.Length > 1) { TitleRoot(args[1]); return; }
             if (args[0] == "watch-foreground") { WatchForeground(); return; }
+            if (args[0] == "screen-capture" && args.Length > 6) { ScreenCapture.Run(args); return; }
 
             var stdinThread = new Thread(() => {
                 try { while (true) { string l = Console.In.ReadLine(); if (l == null || l.Trim() == "stop") { capturing = false; break; } } }
@@ -915,12 +1296,15 @@ class AudioCapture
 
             if (args[0] == "capture" && args.Length > 1)
                 CaptureProcessAudio(uint.Parse(args[1]), false);
+            // Everything the PC plays on any device, but FrogShare itself (the pid given)
+            else if (args[0] == "capture-all" && args.Length > 1)
+                CaptureAllBut(new[] { uint.Parse(args[1]) }, "all", true);
             else if (args[0] == "capture-exclude" && args.Length > 1)
-                CaptureProcessAudio(uint.Parse(args[1]), true);
+                CaptureAllBut(new[] { uint.Parse(args[1]) }, "system-except", false);
             else if (args[0] == "capture-system")
                 CaptureSystemAudio();
             else if (args[0] == "capture-exclude-many" && args.Length > 1)
-                CaptureSystemExceptMany(Array.ConvertAll(args[1].Split(','), uint.Parse));
+                CaptureAllBut(Array.ConvertAll(args[1].Split(','), uint.Parse), "system-except", false);
         }
         catch (Exception ex)
         {

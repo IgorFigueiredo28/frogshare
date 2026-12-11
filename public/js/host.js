@@ -7,6 +7,13 @@ async function getSignalUrl() {
 
 // 'wgc' or 'dxgi' once main has said which capturer this launch uses (see fastCapture below)
 let captureModeLabel = null;
+// ...or 'native' while the picture on air comes from the direct capture (see NativeScreenSource)
+function captureLabel() {
+  try {
+    if (localStream?.getVideoTracks()[0]?.sourceTrack?.native) return 'native';
+  } catch {}
+  return captureModeLabel;
+}
 function reportError(message, stack, context) {
   getSignalUrl().then(url => {
     fetch(`${url}/api/errors`, {
@@ -17,9 +24,9 @@ function reportError(message, stack, context) {
         level: 'error',
         message: String(message).slice(0, 2000),
         stack: stack ? String(stack).slice(0, 5000) : null,
-        context: { ...(context || {}), capture: captureModeLabel },
+        context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.3',
+        app_version: '1.8.4',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -856,14 +863,156 @@ document.querySelectorAll('input[name="q-res"], input[name="q-fps"]').forEach(in
   });
 });
 
+// ======== Direct screen capture (Windows before 11 24H2) ========
+// There Chromium captures a whole screen at ~32 fps at most, whatever the stream asks for (see main.js).
+// The helper copies the screen on the GPU and sends every new picture, up to the stream's fps; the frames
+// arrive here one by one. This stands in for the captured track: the redraw pipeline reads it, the
+// quality controls set its fps, and stopping it stops the helper. The mouse isn't in the picture.
+const nativeCapture = { supported: false, recommended: false, forced: false, wanted: true, off: false, losses: 0 };
+const NATIVE_CAPTURE_KEY = 'fs-native-capture';
+try { nativeCapture.wanted = localStorage.getItem(NATIVE_CAPTURE_KEY) !== '0'; } catch {}
+const nativeSources = new Map();
+
+class NativeScreenSource extends EventTarget {
+  constructor(info, fps) {
+    super();
+    this.native = true;
+    this.id = info.id;
+    this.kind = 'video';
+    this.readyState = 'live';
+    this.contentHint = 'motion';
+    this.settings = { width: info.width, height: info.height, frameRate: fps, displaySurface: 'monitor' };
+    this.worker = null;
+    // Frames with the worker, by timestamp: each settles once the worker closed it (see closeFrame there)
+    this.pending = new Map();
+    this.keeper = null;
+    nativeSources.set(this.id, this);
+  }
+  getSettings() { return { ...this.settings }; }
+  async applyConstraints(constraints) {
+    const fps = constraints?.frameRate?.max || constraints?.frameRate?.ideal;
+    if (!fps || this.readyState !== 'live') return;
+    this.settings.frameRate = fps;
+    await window.electronAPI.setNativeCaptureFps(this.id, fps);
+  }
+  attach(worker) { this.worker = worker; }
+  push(frame) {
+    if (this.readyState !== 'live' || !this.worker) { frame.close(); return; }
+    const ts = frame.timestamp;
+    return new Promise((resolve) => {
+      this.pending.set(ts, resolve);
+      try {
+        this.worker.postMessage({ nativeFrame: frame }, [frame]);
+      } catch {
+        this.pending.delete(ts);
+        try { frame.close(); } catch {}
+        resolve();
+      }
+    });
+  }
+  ack(ts) {
+    const resolve = this.pending.get(ts);
+    if (!resolve) return;
+    this.pending.delete(ts);
+    resolve();
+  }
+  // The worker finished: whatever it still had is let go
+  detach() {
+    this.worker = null;
+    for (const resolve of this.pending.values()) resolve();
+    this.pending.clear();
+  }
+  stop() {
+    if (this.readyState === 'ended') return;
+    this.readyState = 'ended';
+    nativeSources.delete(this.id);
+    this.keeper?.stop();
+    window.electronAPI.stopNativeCapture(this.id).catch(() => {});
+    // The worker draws what it already has, then ends the track
+    this.worker?.postMessage({ nativeEnd: true });
+  }
+}
+
+window.electronAPI.onNativeFrame?.((id, frame) => {
+  const source = nativeSources.get(id);
+  if (!source) { frame.close(); return; }
+  return source.push(frame);
+});
+
+// The helper stopped on its own (the screen changed resolution, went away for good, or the helper died):
+// the same screen is captured again, by Chromium after the third time in a session
+window.electronAPI.onNativeCaptureEnded?.(async ({ id, reason }) => {
+  const source = nativeSources.get(id);
+  if (!source) return;
+  source.stop();
+  if (++nativeCapture.losses >= 3) nativeCapture.off = true;
+  const live = localStream?.getVideoTracks()[0];
+  if (!isStreaming || live?.sourceTrack !== source) return;
+  try {
+    await switchVideo(sourceById(currentSource.id));
+  } catch (err) {
+    reportError('Direct capture ended and capturing the screen again failed: ' + err.message, err.stack, { reason });
+    pauseStreaming();
+  }
+});
+
+function useNativeCapture(sourceId) {
+  return nativeCapture.supported && (nativeCapture.recommended || nativeCapture.forced) && nativeCapture.wanted
+    && !nativeCapture.off && String(sourceId).startsWith('screen:') && typeof MediaStreamTrackGenerator !== 'undefined';
+}
+
+// null: Chromium captures this one (main reports why the direct capture couldn't start)
+async function captureScreenDirectly(sourceId) {
+  if (!useNativeCapture(sourceId)) return null;
+  const fps = effFps();
+  const result = await window.electronAPI.startNativeCapture({ displayId: sourceById(sourceId).displayId, fps })
+    .catch((err) => ({ error: err.message }));
+  if (!result || result.error) return null;
+  const source = new NativeScreenSource(result, fps);
+  source.keeper = keepEncoderStatsVisible(sourceId);
+  return source;
+}
+
+// Chromium tells which encoder a link uses, and whether it's on the GPU, only while the page itself is
+// capturing something (camera or screen). With the direct capture nothing is: the stuck-encoder repair
+// and the stream reports went blind (measured). So a Chromium capture of the same screen stays open next
+// to it, at 1 fps and tiny, and is never sent anywhere. Where the direct capture is offered, Chromium's own
+// is the old DXGI one, which then reads the screen once a second.
+function keepEncoderStatsVisible(sourceId) {
+  const keeper = { track: null, stopped: false, stop() { this.stopped = true; this.track?.stop(); } };
+  withCaptureLock(async () => {
+    if (keeper.stopped) return;
+    await window.electronAPI.setCaptureSource(sourceId);
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { cursor: 'never', frameRate: { max: 1 }, width: { max: 320 }, height: { max: 180 } }, audio: false
+    });
+    keeper.track = stream.getVideoTracks()[0];
+    if (keeper.stopped) keeper.track.stop();
+  }).catch(() => {});
+  return keeper;
+}
+
+// Main hands over the source set just before, so two captures starting at once must not interleave
+let captureLock = Promise.resolve();
+function withCaptureLock(fn) {
+  const run = captureLock.then(fn, fn);
+  // One that never answers mustn't hold the next ones forever
+  captureLock = Promise.race([run.catch(() => {}), new Promise(r => setTimeout(r, 10000))]);
+  return run;
+}
+
 // ======== Capture video (cursor hidden) ========
 async function captureVideo(sourceId) {
-  await window.electronAPI.setCaptureSource(sourceId);
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    // Keeps the mouse out of the stream, so a fullscreen game shows only its own crosshair. Electron 33
-    // ignored this and drew the cursor; 44 honours it for both window and screen capture (measured).
-    video: { cursor: 'never', frameRate: { ideal: effFps(), max: effFps() } },
-    audio: false
+  const direct = await captureScreenDirectly(sourceId);
+  if (direct) return gpuBackedTrack(direct);
+  const stream = await withCaptureLock(async () => {
+    await window.electronAPI.setCaptureSource(sourceId);
+    return navigator.mediaDevices.getDisplayMedia({
+      // Keeps the mouse out of the stream, so a fullscreen game shows only its own crosshair. Electron 33
+      // ignored this and drew the cursor; 44 honours it for both window and screen capture (measured).
+      video: { cursor: 'never', frameRate: { ideal: effFps(), max: effFps() } },
+      audio: false
+    });
   });
   const source = stream.getVideoTracks()[0];
   // Never more than what was picked: a window asked for and a whole screen handed back goes nowhere
@@ -963,6 +1112,26 @@ let away = false, card = null;
 let camFrame = null, camLayout = null, camReader = null, camRect = null;
 // Output: the screen frame last drawn (kept while the camera is on, to redraw it under a new camera frame)
 let canvas = null, ctx = null, lastScreen = null, lastScreenAt = 0, lastOutAt = 0, lastOutTs = -Infinity;
+// Direct capture: frames come one by one, and each one closed is reported back, because the helper's
+// texture behind it is only reused then. The one kept for the camera is a copy, so it can't hold a texture.
+let ackFrames = false, nativeCtl = null, copyCanvas = null, copyCtx = null;
+function closeFrame(frame) {
+  const ts = frame.timestamp;
+  frame.close();
+  if (ackFrames) self.postMessage({ ack: ts });
+}
+function copyFrame(frame) {
+  const { w, h } = targetSize(frame.displayWidth, frame.displayHeight);
+  if (!copyCanvas) copyCanvas = new OffscreenCanvas(w, h);
+  if (!copyCtx || copyCanvas.width !== w || copyCanvas.height !== h) {
+    copyCanvas.width = w;
+    copyCanvas.height = h;
+    copyCtx = copyCanvas.getContext('2d', { alpha: false });
+    copyCtx.imageSmoothingQuality = 'high';
+  }
+  copyCtx.drawImage(frame, 0, 0, w, h);
+  return new VideoFrame(copyCanvas, { timestamp: frame.timestamp });
+}
 function targetSize(w, h) {
   const box = PRESET_BOX[quality.res];
   if (!box || !w || !h) return { w, h };
@@ -1054,13 +1223,28 @@ function render(src, ts, stats) {
 }
 self.onmessage = async (e) => {
   const d = e.data;
+  // A direct capture frame: queued for the loop below, or dropped while two are already waiting
+  if (d.nativeFrame) {
+    if (nativeCtl && nativeCtl.desiredSize > 0) nativeCtl.enqueue(d.nativeFrame);
+    else closeFrame(d.nativeFrame);
+    return;
+  }
+  if (d.nativeEnd) {
+    if (nativeCtl) { try { nativeCtl.close(); } catch {} nativeCtl = null; }
+    return;
+  }
   if (d.quality) quality = d.quality;
   if ('away' in d) away = !!d.away;
   if (d.card) { if (card) card.close(); card = d.card; }
   if ('camLayout' in d) camLayout = d.camLayout;
   if ('cam' in d) { if (d.cam) readCam(d.cam); else stopCam(); }
-  if (!e.data.readable) return;
-  const reader = e.data.readable.getReader();
+  if (!d.readable && !d.native) return;
+  let readable = d.readable;
+  if (d.native) {
+    ackFrames = true;
+    readable = new ReadableStream({ start(c) { nativeCtl = c; } }, { highWaterMark: 2 });
+  }
+  const reader = readable.getReader();
   canvas = new OffscreenCanvas(e.data.width || 1920, e.data.height || 1080);
   ctx = canvas.getContext('2d', { alpha: false });
   ctx.imageSmoothingQuality = 'high';
@@ -1080,15 +1264,15 @@ self.onmessage = async (e) => {
       }
       lastArrival = t0;
       // 15% slack so a 60fps source isn't halved by capture jitter
-      if (frame.timestamp - lastTs < (1e6 / quality.fps) * 0.85) { frame.close(); continue; }
+      if (frame.timestamp - lastTs < (1e6 / quality.fps) * 0.85) { closeFrame(frame); continue; }
       lastTs = frame.timestamp;
       render(frame, frame.timestamp, { read, bursts, longGaps, maxGap });
       read = 0; bursts = 0; longGaps = 0; maxGap = 0;
       // Kept only while the camera is on, the one frame it may need to be redrawn under (see camTick)
       if (lastScreen) lastScreen.close();
-      lastScreen = camFrame ? frame : null;
+      lastScreen = camFrame ? (ackFrames ? copyFrame(frame) : frame) : null;
       lastScreenAt = t0;
-      if (!lastScreen) frame.close();
+      if (lastScreen !== frame) closeFrame(frame);
     }
     self.postMessage({ done: true });
   } catch (err) {
@@ -1100,10 +1284,11 @@ self.onmessage = async (e) => {
 `;
 
 function gpuBackedTrack(source) {
-  if (typeof MediaStreamTrackProcessor === 'undefined' || typeof MediaStreamTrackGenerator === 'undefined') {
+  if (!source.native && (typeof MediaStreamTrackProcessor === 'undefined' || typeof MediaStreamTrackGenerator === 'undefined')) {
     return source;
   }
-  const processor = new MediaStreamTrackProcessor({ track: source, maxBufferSize: 2 });
+  // A direct capture source hands its frames to the worker itself (see NativeScreenSource)
+  const processor = source.native ? null : new MediaStreamTrackProcessor({ track: source, maxBufferSize: 2 });
   const generator = new MediaStreamTrackGenerator({ kind: 'video' });
   generator.contentHint = 'motion';
   generator.sourceTrack = source;
@@ -1117,6 +1302,7 @@ function gpuBackedTrack(source) {
 
   worker.onmessage = (e) => {
     const m = e.data;
+    if ('ack' in m) { source.ack(m.ack); return; }
     if (m.frame) {
       pipe.inFrames += m.read;
       pipe.bursts += m.bursts;
@@ -1135,16 +1321,22 @@ function gpuBackedTrack(source) {
       pacer.clear();
       writer.close().catch(() => {});
       worker.terminate();
+      source.detach?.();
       for (const t of worker.camClones || []) t.stop();
     }
   };
   worker.onerror = (e) => reportError('GPU frame pipeline worker error: ' + e.message);
 
   const settings = source.getSettings();
-  worker.postMessage(
-    { readable: processor.readable, quality: workerQuality(), width: settings.width, height: settings.height },
-    [processor.readable]
-  );
+  if (source.native) {
+    worker.postMessage({ native: true, quality: workerQuality(), width: settings.width, height: settings.height });
+    source.attach(worker);
+  } else {
+    worker.postMessage(
+      { readable: processor.readable, quality: workerQuality(), width: settings.width, height: settings.height },
+      [processor.readable]
+    );
+  }
   // A new capture (another window, the source coming back) gets the camera and the away card again
   attachWorkerExtras(worker);
   return generator;
@@ -1170,6 +1362,8 @@ btnStart.addEventListener('click', async () => {
   // the start takes can't send this stream to another room (see handleGroupInvite)
   starting = true;
   const guestRoom = group.guestRoom;
+  // What this start set going, for discardFailedStart
+  let startTracks = [];
 
   try {
     const mode = getAudioMode();
@@ -1193,6 +1387,7 @@ btnStart.addEventListener('click', async () => {
       videoTrack = standbyCardTrack();
     }
     const tracks = [videoTrack];
+    startTracks = tracks;
 
     // 2. Handle audio based on mode
     if (mode === 'process' && selectedPid) {
@@ -1257,6 +1452,7 @@ btnStart.addEventListener('click', async () => {
     if (waiting) await waitForWindow(true);
 
   } catch (err) {
+    if (!isStreaming) await discardFailedStart(startTracks);
     showToast('Erro: ' + err.message);
     reportError('Start streaming failed: ' + err.message, err.stack);
     btnStart.disabled = false;
@@ -1265,6 +1461,25 @@ btnStart.addEventListener('click', async () => {
     starting = false;
   }
 });
+
+// A start that fails after the capture began (the room server not answering, the sound failing to set up)
+// used to leave the capture, its redraw and the sound helper running until the app was closed, and each
+// new try started another set. Now everything it started stops.
+async function discardFailedStart(tracks) {
+  if (localStream && tracks.every(t => localStream.getTracks().includes(t))) {
+    localStream = null;
+    syncPreview();
+  }
+  for (const t of tracks) {
+    if (t.kind === 'video') stopVideoTrack(t);
+    else if (t !== silentAudio?.track) t.stop();
+  }
+  releaseSilentAudio();
+  await window.electronAPI.stopAudioCapture().catch(() => {});
+  window.electronAPI.removeAudioListeners();
+  if (audioWorkletNode) { audioWorkletNode.disconnect(); audioWorkletNode = null; }
+  if (audioContext) { audioContext.close().catch(() => {}); audioContext = null; }
+}
 
 // ======== WebRTC ========
 async function configureVideoSender(pc, maxBitrate, label) {
@@ -1943,6 +2158,13 @@ function updateUploadBudget(samples, captureSteady) {
 // 320x180 at 7 fps until someone reconnected. While the GPU encoder works here, rebuild just that link
 // (the viewer swaps to the new one on its own). Not during the standby card, which is software on purpose.
 const encoderHeal = { gpuSeen: false, softTicks: new Map(), lastAt: new Map(), count: new Map() };
+// A link that was on OpenH264 from its very first frame was never rebuilt, since no link had been seen on
+// the GPU yet. Chromium says up front whether this PC encodes H264 on the GPU, asked for Main, the profile
+// the links prefer (see preferH264): baseline is on the CPU even with an NVIDIA (measured).
+navigator.mediaCapabilities?.encodingInfo?.({
+  type: 'webrtc',
+  video: { contentType: 'video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f', width: 1920, height: 1080, bitrate: 12e6, framerate: 60 }
+}).then((info) => { if (info.supported && info.powerEfficient) encoderHeal.gpuSeen = true; }).catch(() => {});
 function healStuckEncoders(samples) {
   if (samples.some(s => s.gpu)) encoderHeal.gpuSeen = true;
   for (const s of samples) {
@@ -2150,7 +2372,8 @@ async function reportQuality(samples, pipeline) {
     viewers,
     pipeline,
     mode: sfu.active ? 'sfu' : 'p2p',
-    capture: fastCapture.active ? 'wgc' : 'dxgi',
+    capture: captureLabel() === 'native' ? 'native' : fastCapture.active ? 'wgc' : 'dxgi',
+    os: health?.os || null,
     appCpu: health?.cpu || null,
     gpu: health?.gpu || null,
     roomViewers: roomViewerCount,
@@ -2162,7 +2385,7 @@ async function reportQuality(samples, pipeline) {
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.3', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.4', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -2967,6 +3190,31 @@ fastCaptureInput.addEventListener('change', async () => {
   } else {
     showToast('Reiniciando o FrogShare para trocar a captura…');
     setTimeout(() => window.electronAPI.setFastCapture(on, true), 900);
+  }
+});
+
+// ======== Direct capture switch ========
+// Shown only where it helps (see main.js): on by default there, and switching it while live captures the
+// screen again the new way
+const nativeCaptureRow = document.getElementById('native-capture-row');
+const nativeCaptureInput = document.getElementById('native-capture');
+window.electronAPI.getNativeCapture?.().then((state) => {
+  Object.assign(nativeCapture, { supported: state.supported, recommended: state.recommended, forced: state.forced });
+  nativeCaptureRow.hidden = !(state.supported && (state.recommended || state.forced));
+  nativeCaptureInput.checked = nativeCapture.wanted;
+  document.getElementById('native-capture-why').textContent = state.build && state.build < 26100
+    ? 'nesta versão do Windows' : 'com a captura rápida desligada';
+}).catch(() => {});
+nativeCaptureInput.addEventListener('change', async () => {
+  nativeCapture.wanted = nativeCaptureInput.checked;
+  // Turned on by hand: another chance, even after it was lost three times
+  if (nativeCapture.wanted) Object.assign(nativeCapture, { off: false, losses: 0 });
+  try { localStorage.setItem(NATIVE_CAPTURE_KEY, nativeCapture.wanted ? '1' : '0'); } catch {}
+  if (!isStreaming || !currentSource.isScreen || standby.active) return;
+  try {
+    await switchVideo(sourceById(currentSource.id));
+  } catch (err) {
+    showToast('Não deu para trocar a captura: ' + err.message);
   }
 });
 

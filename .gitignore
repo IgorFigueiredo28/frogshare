@@ -7,3 +7,6 @@ dist/
 
 # Local dev launch configs (preview server)
 .claude/
+
+# Measurements you run (tests/medir-captura.ps1): they stay on this PC
+tests/resultados/
