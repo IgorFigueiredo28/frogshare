@@ -1,6 +1,29 @@
 /* Desktop app layout. Colors, type, radii and shared components come from /brand/frog-theme.css. */
 
-body { min-height: 100vh; user-select: none; }
+/* The page scrolls below the title bar, so the scrollbar never runs under the window's buttons */
+html { height: 100%; overflow: hidden; }
+body {
+  height: calc(100% - env(titlebar-area-height, 0px)); margin-top: env(titlebar-area-height, 0px);
+  overflow-y: auto; user-select: none;
+}
+
+/* ================= Title bar (Windows) ================= */
+/* The window's own title bar, drawn here in the theme's colors (titleBarOverlay in src/main.js). Windows keeps
+   its buttons to the right of it, painted to match. Elsewhere env() is 0 and the bar takes no space. */
+.title-bar {
+  position: fixed; top: 0; left: 0; z-index: 40;
+  width: env(titlebar-area-width, 0px); height: env(titlebar-area-height, 0px);
+  display: flex; align-items: center; gap: var(--space-2); padding-left: 12px; overflow: hidden;
+  background: var(--bg); color: var(--text);
+  font: 400 12px var(--font-ui);
+  -webkit-app-region: drag;
+}
+.title-bar img { width: 16px; height: 16px; }
+.window-inactive .title-bar { color: var(--text-2); }
+/* What floats over the page stays below the bar, like in any window: the toast under the header, the
+   modal's shade over the page only */
+:root { --toast-top: calc(76px + env(titlebar-area-height, 0px)); }
+.modal-overlay { top: env(titlebar-area-height, 0px); }
 
 /* ================= Top bar ================= */
 .app-top {

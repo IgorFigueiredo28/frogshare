@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.6',
+        app_version: '1.8.7',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -232,6 +232,8 @@ function syncPreview() {
 window.electronAPI.onWindowFocus((focused) => {
   windowFocused = focused;
   syncPreview();
+  // The title bar dims like Windows' own while another window is in front
+  document.documentElement.classList.toggle('window-inactive', !focused);
 });
 document.addEventListener('visibilitychange', syncPreview);
 const roomCodeEl = document.getElementById('room-code');
@@ -2467,7 +2469,7 @@ async function reportQuality(samples, pipeline) {
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.6', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.7', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -3036,17 +3038,20 @@ function versionOlder(a, b) {
   return false;
 }
 
-// Downloads in the background, checks the file against the hash the server publishes, then
-// installs silently and reopens. Without a published hash it falls back to the browser download.
+// Downloads in the background and checks the file against the hash the server publishes. It installs when
+// the app is closed, or at the next launch on the splash, before the app opens: the app never restarts by
+// itself while open. "Reiniciar agora" installs it right away. Without a published hash it falls back to the
+// browser download.
 const updateText = document.getElementById('update-text');
 const updateProgress = document.getElementById('update-progress');
 const btnUpdate = document.getElementById('btn-update');
-const btnUpdateLater = document.getElementById('btn-update-later');
+
+let updateStarted = false;
+let latestUpdate = null;
+let readyVersion = null;
 
 function offerBrowserDownload(latest, message) {
-  stopAutoInstall();
-  autoInstall.version = null;
-  btnUpdateLater.hidden = true;
+  readyVersion = null;
   updateText.textContent = message;
   updateProgress.hidden = true;
   btnUpdate.disabled = false;
@@ -3054,63 +3059,19 @@ function offerBrowserDownload(latest, message) {
   btnUpdate.onclick = () => window.electronAPI.openDownload(latest.url);
 }
 
-let updateStarted = false;
-let latestUpdate = null;
-
-// A downloaded update goes in by itself while nobody would lose anything: this window in front, nothing live,
-// starting or joining a group. The banner counts down first, with a way out. Otherwise it waits for such a
-// moment, for the app being closed, or for the next launch (main installs it then, before any window).
-const autoInstall = { version: null, allowed: false, declined: false, timer: null, watch: null, left: 0 };
-const AUTO_INSTALL_SECS = 10;
-const busyForUpdate = () => isStreaming || starting || !!group.guestRoom;
-
 function showUpdateReady() {
-  btnUpdateLater.hidden = true;
-  updateText.textContent = `Versão ${autoInstall.version} baixada. Ela entra sozinha quando você fechar ou abrir o FrogShare de novo.`;
+  updateText.textContent = `Versão ${readyVersion} baixada. Ela entra sozinha quando você fechar ou abrir o FrogShare de novo.`;
   btnUpdate.disabled = false;
   btnUpdate.textContent = 'Reiniciar agora';
-  btnUpdate.onclick = () => installUpdateNow(false);
+  btnUpdate.onclick = installUpdateNow;
 }
 
-function maybeAutoInstall() {
-  if (!autoInstall.version || !autoInstall.allowed || autoInstall.declined || autoInstall.timer || !windowFocused || busyForUpdate()) return;
-  autoInstall.left = AUTO_INSTALL_SECS;
-  btnUpdateLater.hidden = false;
-  btnUpdate.onclick = () => { stopAutoInstall(); installUpdateNow(false); };
-  const tick = () => {
-    if (!windowFocused || busyForUpdate()) return stopAutoInstall();
-    if (autoInstall.left <= 0) {
-      stopAutoInstall();
-      installUpdateNow(true);
-      return;
-    }
-    updateText.textContent = `Versão ${autoInstall.version} baixada. O FrogShare reinicia para atualizar em ${autoInstall.left} s.`;
-    autoInstall.left -= 1;
-  };
-  tick();
-  autoInstall.timer = setInterval(tick, 1000);
-}
-
-function stopAutoInstall() {
-  if (!autoInstall.timer) return;
-  clearInterval(autoInstall.timer);
-  autoInstall.timer = null;
-  showUpdateReady();
-}
-
-btnUpdateLater.addEventListener('click', () => {
-  autoInstall.declined = true;
-  stopAutoInstall();
-});
-window.electronAPI.onWindowFocus((focused) => { if (focused) maybeAutoInstall(); });
-
-async function installUpdateNow(auto) {
+async function installUpdateNow() {
   btnUpdate.disabled = true;
-  btnUpdateLater.hidden = true;
   // A failure in the app's own process still ends in the browser download, never in a stuck button
-  const install = await window.electronAPI.installUpdate({ auto }).catch(() => ({ ok: false, error: 'o instalador não abriu' }));
+  const install = await window.electronAPI.installUpdate().catch(() => ({ ok: false, error: 'o instalador não abriu' }));
   if (install.ok) {
-    updateText.textContent = `Atualizando para a versão ${autoInstall.version}. O FrogShare abre de novo sozinho.`;
+    updateText.textContent = `Atualizando para a versão ${readyVersion}. O FrogShare abre de novo sozinho.`;
     btnUpdate.textContent = 'Instalando…';
   } else if (install.cancelled) {
     showUpdateReady();
@@ -3134,13 +3095,8 @@ async function startUpdate(latest) {
     return;
   }
   updateProgress.hidden = true;
-  autoInstall.version = result.version;
-  // Two automatic tries already, and this is still the old version: from now on only the button installs it
-  autoInstall.allowed = (result.tries || 0) < 2;
+  readyVersion = result.version;
   showUpdateReady();
-  // Checked again every few seconds: a stream that ends, a group left
-  autoInstall.watch = autoInstall.watch || setInterval(maybeAutoInstall, 3000);
-  maybeAutoInstall();
 }
 
 window.electronAPI.onUpdateProgress(({ received, total }) => {
@@ -4009,6 +3965,13 @@ renderPrivacy();
 fixedRoom().then(renderLinkCard).catch(() => renderLinkCard());
 
 // ======== Init ========
+// The window's frame takes this page's theme: the title bar is drawn here, and Windows paints its buttons
+// and border to match (src/main.js). null: following the system.
+function syncWindowTheme() {
+  window.electronAPI.setWindowTheme?.(document.documentElement.getAttribute('data-theme'));
+}
+new MutationObserver(syncWindowTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+syncWindowTheme();
 initPermissions();
 loadSources();
 loadAudioSessions();

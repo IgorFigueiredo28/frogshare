@@ -41,7 +41,7 @@ function reportMainError(message, stack, context) {
         message: String(message).slice(0, 2000),
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: context || null,
-        app_version: '1.8.6'
+        app_version: '1.8.7'
       })
     }).catch(() => {});
   } catch {}
@@ -78,6 +78,8 @@ function deliverInvite(invite) {
   if (!invite) return;
   if (!mainWindow || mainWindow.isDestroyed() || !inviteReady) {
     pendingInvite = invite;
+    // Clicked while the splash downloads an update: the app opens now and the update waits
+    skipSplashDownload?.();
     return;
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -101,6 +103,9 @@ if (isDev && process.env.FROGSHARE_MULTI === '1') {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
+    } else if (splash && !splash.isDestroyed() && splash.isVisible()) {
+      // Still on the splash: it comes to the front
+      splash.focus();
     }
   });
 }
@@ -170,6 +175,56 @@ let tray;
 let serverInstance;
 let audioCaptureProcess = null;
 let pendingCaptureSourceId = null;
+// macOS takes the icon from the app bundle
+const APP_ICON = isMac ? undefined : path.join(__dirname, '..', 'server', 'public', 'brand', 'icon.ico');
+// --hidden runs the app without a window, for automated checks that must not steal focus
+const runHidden = process.argv.includes('--hidden');
+
+// ======== Window frame in the theme's colors ========
+// Windows: the page draws the title bar (.title-bar in host.html) and Windows keeps its buttons, painted in
+// the page's background and text colors, with the border in the theme's green, like FrogAgenda's. The page
+// says which theme the person picked (or none: the system's), kept for the next launch so the window opens
+// in the right colors. Same values as /brand/frog-theme.css.
+const FRAME_COLORS = {
+  dark: { bg: '#0B1A10', text: '#E7F5E3', border: '#3B6545' },
+  light: { bg: '#F3F8EC', text: '#14301C', border: '#A9CB8D' }
+};
+const TITLE_BAR_HEIGHT = 32;
+const windowThemeFile = () => path.join(app.getPath('userData'), 'window-theme.json');
+let themeOverride = null;
+try {
+  const saved = JSON.parse(fs.readFileSync(windowThemeFile(), 'utf8')).override;
+  if (saved === 'dark' || saved === 'light') themeOverride = saved;
+} catch {}
+const frameColors = () => FRAME_COLORS[themeOverride || (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')];
+
+function titleBarOptions() {
+  if (process.platform !== 'win32') return {};
+  const c = frameColors();
+  return { titleBarStyle: 'hidden', titleBarOverlay: { color: c.bg, symbolColor: c.text, height: TITLE_BAR_HEIGHT }, accentColor: c.border };
+}
+
+function paintFrame() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const c = frameColors();
+  mainWindow.setBackgroundColor(c.bg);
+  if (process.platform === 'win32') {
+    mainWindow.setTitleBarOverlay({ color: c.bg, symbolColor: c.text, height: TITLE_BAR_HEIGHT });
+    mainWindow.setAccentColor(c.border);
+  }
+}
+
+// override: 'dark', 'light' or null (following the system)
+ipcMain.handle('set-window-theme', (event, override) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+  if (override !== null && override !== 'dark' && override !== 'light') return false;
+  if (override !== themeOverride) {
+    themeOverride = override;
+    try { fs.writeFileSync(windowThemeFile(), JSON.stringify({ override })); } catch {}
+  }
+  paintFrame();
+  return true;
+});
 
 async function createWindow() {
   mainWindow = new BrowserWindow({
@@ -178,8 +233,7 @@ async function createWindow() {
     minWidth: 600,
     minHeight: 500,
     title: 'FrogShare',
-    // macOS takes the icon from the app bundle
-    icon: isMac ? undefined : path.join(__dirname, '..', 'server', 'public', 'brand', 'icon.ico'),
+    icon: APP_ICON,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -187,11 +241,24 @@ async function createWindow() {
       backgroundThrottling: false
     },
     // Matches the theme's page background so the window doesn't flash before the page paints
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0B1A10' : '#F3F8EC',
+    backgroundColor: frameColors().bg,
+    ...titleBarOptions(),
     autoHideMenuBar: true,
-    // --hidden runs the app without a window, for automated checks that must not steal focus
-    show: !process.argv.includes('--hidden')
+    // Shown once the page has painted, already in its colors; then the splash goes
+    show: false
   });
+  let shown = false;
+  let showFallback = null;
+  const showMain = () => {
+    if (shown || mainWindow.isDestroyed()) return;
+    shown = true;
+    clearTimeout(showFallback);
+    if (!runHidden) mainWindow.show();
+    closeSplash();
+  };
+  mainWindow.once('ready-to-show', showMain);
+  // A page that never paints still gets its window
+  showFallback = setTimeout(showMain, 10000);
 
   const sendFocus = () => {
     if (!mainWindow.isDestroyed()) {
@@ -558,7 +625,8 @@ app.on('web-contents-created', (event, contents) => {
 if (process.platform === 'win32') app.setAppUserModelId(isDev ? 'com.screenshare.app.dev' : 'com.screenshare.app');
 
 app.whenReady().then(async () => {
-  if (await installReadyUpdateAtLaunch()) return;
+  // Following the system's theme: a change there repaints the frame too
+  nativeTheme.on('updated', paintFrame);
   loadOverlayPrefs();
   // Only what the app uses: screen capture and the clipboard (copy link). Everything else is refused.
   const allowed = new Set(['media', 'display-capture', 'clipboard-sanitized-write', 'clipboard-read']);
@@ -584,6 +652,13 @@ app.whenReady().then(async () => {
     try { callback(source ? { video: source } : {}); } catch {}
   }, { useSystemPicker: false });
 
+  // Windows: the splash looks for a new version first and installs it before the app opens
+  const ended = await updateBeforeOpening().catch((err) => {
+    reportMainError('Update before opening failed: ' + err.message, err.stack);
+    return false;
+  });
+  if (ended || appQuitting) return;
+  splashStatus({ step: 'opening' });
   await createWindow();
 });
 
@@ -1110,6 +1185,8 @@ const installerFile = (version) => path.join(updateDir(), `FrogShare-Setup-${ver
 // "FrogShare is open" question, and the shortcuts stay as they are. --force-run opens the new version after.
 const UPDATE_ARGS = ['--updated', '/S'];
 const UPDATE_REOPEN_ARGS = [...UPDATE_ARGS, '--force-run'];
+// A download that stops moving for this long gives up
+const DOWNLOAD_STALL_MS = 30000;
 // Some PCs never let the downloaded installer start: an antivirus, or Windows' own app control, refusing an
 // unsigned program from the temp folder ("spawn UNKNOWN", seen from 1.4.4, 1.6.1 and 1.7.3, whose updates
 // then never installed). That is remembered here, so the next launch offers the download in the browser.
@@ -1135,10 +1212,10 @@ function versionOlder(a, b) {
 
 // Big Drive files come back as a "can't scan this file for viruses" page; its form leads to the file.
 // Accepting the warning up front (confirm=t) answers in ~2s; the form's own link took ~16s (measured).
-async function fetchDriveFile(url) {
+async function fetchDriveFile(url, signal) {
   const direct = new URL(url);
   if (direct.hostname === 'drive.usercontent.google.com') direct.searchParams.set('confirm', 't');
-  let res = await fetch(direct);
+  let res = await fetch(direct, { signal });
   if ((res.headers.get('content-type') || '').includes('text/html')) {
     const html = await res.text();
     const action = html.match(/<form[^>]*action="([^"]+)"/);
@@ -1150,7 +1227,7 @@ async function fetchDriveFile(url) {
     for (const m of html.matchAll(/<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"/g)) {
       next.searchParams.set(m[1], m[2]);
     }
-    res = await fetch(next);
+    res = await fetch(next, { signal });
   }
   if (!res.ok || !res.body) throw new Error(`o Drive respondeu ${res.status}`);
   return res;
@@ -1158,6 +1235,7 @@ async function fetchDriveFile(url) {
 
 function sendUpdateProgress(progress) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update-progress', progress);
+  if (splashState.step === 'downloading') splashStatus({ ...splashState, ...progress });
 }
 
 async function hashFile(file) {
@@ -1166,8 +1244,9 @@ async function hashFile(file) {
   return hash.digest('base64');
 }
 
-async function downloadUpdate() {
-  const latest = await (await fetch(`${SIGNAL_SERVER}/api/app-version`)).json();
+// latest: what the splash already got from the server; otherwise it's asked now
+async function downloadUpdate(latest) {
+  latest = latest || await (await fetch(`${SIGNAL_SERVER}/api/app-version`)).json();
   if (!latest.version || !versionOlder(app.getVersion(), latest.version)) throw new Error('já está na versão mais recente');
   if (!latest.sha512 || !latest.size) throw new Error('essa versão ainda não tem verificação publicada');
 
@@ -1180,13 +1259,25 @@ async function downloadUpdate() {
     return rememberReadyUpdate(latest, file);
   }
 
-  const res = await fetchDriveFile(latest.url);
+  // A download that stops moving (a connection gone quiet) gives up instead of waiting forever
+  const stall = new AbortController();
+  let stallTimer = setTimeout(() => stall.abort(), DOWNLOAD_STALL_MS);
+  const stalledOr = (err) => (stall.signal.aborted ? new Error('o download parou') : err);
+  let res;
+  try {
+    res = await fetchDriveFile(latest.url, stall.signal);
+  } catch (err) {
+    clearTimeout(stallTimer);
+    throw stalledOr(err);
+  }
   const hash = crypto.createHash('sha512');
   const out = fs.createWriteStream(file);
   let received = 0;
   let lastSent = 0;
   try {
     for await (const chunk of res.body) {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => stall.abort(), DOWNLOAD_STALL_MS);
       hash.update(chunk);
       received += chunk.length;
       if (received > latest.size) throw new Error('o arquivo do Drive é maior que o esperado');
@@ -1200,7 +1291,9 @@ async function downloadUpdate() {
   } catch (err) {
     out.destroy();
     fs.rmSync(file, { force: true });
-    throw err;
+    throw stalledOr(err);
+  } finally {
+    clearTimeout(stallTimer);
   }
   sendUpdateProgress({ received, total: latest.size });
 
@@ -1211,7 +1304,7 @@ async function downloadUpdate() {
   return rememberReadyUpdate(latest, file);
 }
 
-// The next launch installs it before opening (installReadyUpdateAtLaunch), checking the hash again
+// The next launch installs it on the splash, before the app opens (updateBeforeOpening), checking the hash again
 function rememberReadyUpdate(latest, file) {
   try { fs.writeFileSync(updateReadyFile(), JSON.stringify({ version: latest.version, size: latest.size, sha512: latest.sha512 })); } catch {}
   return { version: latest.version, file };
@@ -1226,7 +1319,7 @@ ipcMain.handle('download-update', async () => {
     downloadedUpdate = await updateDownload;
     // Closing the app still tries the silent install; the banner points to the browser meanwhile
     if (installBlockedFor(downloadedUpdate.version)) return { ok: false, error: INSTALL_BLOCKED_MSG, version: downloadedUpdate.version };
-    return { ok: true, version: downloadedUpdate.version, tries: autoInstallTries(downloadedUpdate.version) };
+    return { ok: true, version: downloadedUpdate.version };
   } catch (err) {
     reportMainError('Update download failed: ' + err.message, err.stack);
     return { ok: false, error: err.message };
@@ -1235,11 +1328,11 @@ ipcMain.handle('download-update', async () => {
   }
 });
 
-// auto: the banner's countdown ran out (maybeAutoInstall in host.js), so nothing is asked
-ipcMain.handle('install-update', async (event, { auto = false } = {}) => {
+// The banner's "Reiniciar agora". The app never restarts by itself while open: a downloaded update goes in
+// when it's closed, or on the splash at the next launch.
+ipcMain.handle('install-update', async () => {
   if (!downloadedUpdate) return { ok: false, error: 'nenhuma atualização baixada' };
   if (!canInstallUpdates) return { ok: false, error: 'só dá para instalar pelo app instalado' };
-  if (streamStatus.streaming && auto) return { ok: false, cancelled: true };
   if (streamStatus.streaming) {
     const { response } = await dialog.showMessageBox(mainWindow, {
       type: 'question',
@@ -1252,7 +1345,6 @@ ipcMain.handle('install-update', async (event, { auto = false } = {}) => {
     });
     if (response !== 0) return { ok: false, cancelled: true };
   }
-  if (auto) countAutoInstallTry(downloadedUpdate.version);
   if (!(await launchInstaller(UPDATE_REOPEN_ARGS))) return { ok: false, error: INSTALL_BLOCKED_MSG };
   notifyUpdating(downloadedUpdate.version);
   setTimeout(() => app.quit(), 300);
@@ -1303,9 +1395,12 @@ app.on('will-quit', () => {
 });
 
 // ======== Update on launch ========
-// An update downloaded earlier and not installed on close (Windows shutting down, say) goes in the moment the
-// app is opened, before any window: the installer opens the new version by itself a few seconds later.
-// Two automatic tries per version: if the app still comes back on the old one, the banner's button is left.
+// Like Discord: a splash looks for a new version before the app opens. One downloaded earlier and not
+// installed on close (Windows shutting down, say) goes in at once; otherwise the server is asked, briefly,
+// and a new version is downloaded on the splash and installed. The installer opens the new version by
+// itself a few seconds later. Two automatic tries per version: if the app still comes back on the old one,
+// it opens and the banner's button is left. Only the installed Windows app: macOS updates are a browser
+// download, and an invite link opens the app at once (the update goes in on close or at the next launch).
 const updateReadyFile = () => path.join(app.getPath('userData'), 'update-ready.json');
 const updateTriesFile = () => path.join(app.getPath('userData'), 'update-tries.json');
 const readJsonFile = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
@@ -1332,26 +1427,138 @@ function forgetAppliedUpdates() {
   } catch {}
 }
 
-// Resolves true when the installer started and this launch ends here
-async function installReadyUpdateAtLaunch() {
+// The server is asked for this long at most: one waking up on Render's free plan takes up to a minute, and
+// then the app opens and asks again in the background
+const UPDATE_CHECK_MS = 5000;
+// A download still going after this offers to open the app meanwhile
+const SPLASH_SKIP_AFTER_MS = 10000;
+let splash = null;
+let splashState = { step: 'checking' };
+let skipSplashDownload = null;
+let splashSeq = 0;
+let appQuitting = false;
+app.on('before-quit', () => { appQuitting = true; });
+
+function showSplash() {
+  splash = new BrowserWindow({
+    width: 300,
+    height: 320,
+    title: 'FrogShare',
+    icon: APP_ICON,
+    // The page draws its rounded card; the corners around it stay clear
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    center: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'splash-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  splash.loadURL(`http://127.0.0.1:${serverInstance.port}/splash.html`);
+  splash.once('ready-to-show', () => { if (splash && !splash.isDestroyed() && !runHidden) splash.show(); });
+  splash.on('closed', () => { splash = null; });
+}
+
+// step: checking, downloading (version, received, total, canSkip), installing (version) or opening
+function splashStatus(state) {
+  // seq: the page keeps the newest, whichever of its first question and these messages lands last
+  splashState = { ...state, seq: ++splashSeq };
+  if (splash && !splash.isDestroyed()) splash.webContents.send('splash-status', splashState);
+}
+
+function closeSplash() {
+  if (splash && !splash.isDestroyed()) splash.destroy();
+  splash = null;
+}
+
+ipcMain.handle('splash-status', () => splashState);
+ipcMain.on('splash-skip', (event) => {
+  if (splash && event.sender === splash.webContents) skipSplashDownload?.();
+});
+
+// Resolves true when this launch ends here: the installer took over, or the splash was closed
+async function updateBeforeOpening() {
   if (!canInstallUpdates) return false;
   forgetAppliedUpdates();
-  const ready = readJsonFile(updateReadyFile());
-  if (!ready || !/^\d+\.\d+\.\d+$/.test(ready.version || '') || !versionOlder(app.getVersion(), ready.version)) return false;
   // Opened from a group invite: that comes first; the update goes in on close or at the next launch
-  if (pendingInvite || installBlockedFor(ready.version) || autoInstallTries(ready.version) >= 2) return false;
+  if (pendingInvite) return false;
+  showSplash();
+  splashStatus({ step: 'checking' });
+  const ready = readJsonFile(updateReadyFile());
+  // Two automatic tries already, or Windows blocked the installer: that one is left to the banner's button,
+  // and the server may have a newer one by now
+  if (ready && /^\d+\.\d+\.\d+$/.test(ready.version || '') && versionOlder(app.getVersion(), ready.version)
+    && !installBlockedFor(ready.version) && autoInstallTries(ready.version) < 2) {
+    const update = await checkedInstaller(ready);
+    if (update) return installAtLaunch(update);
+  }
+  const latest = await fetchLatest();
+  if (appQuitting) return true;
+  if (!latest || installBlockedFor(latest.version) || autoInstallTries(latest.version) >= 2) return false;
+  const update = await downloadOnSplash(latest);
+  if (appQuitting) return true;
+  return update ? installAtLaunch(update) : false;
+}
+
+// The installer downloaded earlier, if it's still the file that was checked
+async function checkedInstaller(ready) {
   const file = installerFile(ready.version);
   try {
     if (fs.statSync(file).size !== ready.size || await hashFile(file) !== ready.sha512) throw new Error('changed');
+    return { version: ready.version, file };
   } catch {
     // Gone (a disk cleanup) or no longer the file that was checked: it gets downloaded again
     for (const f of [updateReadyFile(), file]) fs.rmSync(f, { force: true });
-    return false;
+    return null;
   }
-  countAutoInstallTry(ready.version);
-  downloadedUpdate = { version: ready.version, file };
+}
+
+// The version the server offers, if it's newer and has the hash to check it against
+async function fetchLatest() {
+  try {
+    const res = await fetch(`${SIGNAL_SERVER}/api/app-version`, { signal: AbortSignal.timeout(UPDATE_CHECK_MS) });
+    const latest = await res.json();
+    const newer = /^\d+\.\d+\.\d+$/.test(latest.version || '') && versionOlder(app.getVersion(), latest.version);
+    return newer && latest.url && latest.size && latest.sha512 ? latest : null;
+  } catch {
+    return null;
+  }
+}
+
+// The download shows on the splash. One still going after a while offers "Abrir e atualizar depois": the
+// app opens and the download carries on (the banner joins it), to install on close or at the next launch.
+function downloadOnSplash(latest) {
+  return new Promise((resolve) => {
+    let skipTimer = null;
+    const finish = (update) => {
+      clearTimeout(skipTimer);
+      skipSplashDownload = null;
+      resolve(update);
+    };
+    splashStatus({ step: 'downloading', version: latest.version, received: 0, total: latest.size });
+    skipTimer = setTimeout(() => splashStatus({ ...splashState, canSkip: true }), SPLASH_SKIP_AFTER_MS);
+    skipSplashDownload = () => finish(null);
+    updateDownload = downloadUpdate(latest);
+    updateDownload.then(
+      (update) => { downloadedUpdate = update; finish(update); },
+      (err) => { reportMainError('Update download failed: ' + err.message, err.stack, { on: 'splash' }); finish(null); }
+    ).finally(() => { updateDownload = null; });
+  });
+}
+
+// Resolves true when the installer started and this launch ends here
+async function installAtLaunch(update) {
+  countAutoInstallTry(update.version);
+  downloadedUpdate = update;
+  splashStatus({ step: 'installing', version: update.version });
   if (!(await launchInstaller(UPDATE_REOPEN_ARGS))) return false;
-  notifyUpdating(ready.version);
+  notifyUpdating(update.version);
   setTimeout(() => app.quit(), 500);
   return true;
 }

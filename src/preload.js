@@ -51,7 +51,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   openDownload: (url) => ipcRenderer.invoke('open-download', url),
   downloadUpdate: () => ipcRenderer.invoke('download-update'),
-  installUpdate: (options) => ipcRenderer.invoke('install-update', options),
+  installUpdate: () => ipcRenderer.invoke('install-update'),
   onUpdateProgress: (callback) => {
     ipcRenderer.on('update-progress', (_, progress) => callback(progress));
   },
@@ -106,6 +106,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onWindowMinimized: (callback) => {
     ipcRenderer.on('window-minimized', (_, minimized) => callback(minimized));
   },
+  // The theme the person picked ('dark' or 'light'), or null when following the system: the window's frame matches it
+  setWindowTheme: (override) => ipcRenderer.invoke('set-window-theme', override),
   onWindowFocus: (callback) => {
     ipcRenderer.on('window-focus', (_, focused) => callback(focused));
   },

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>FrogShare</title>
+  <script src="/brand/theme.js"></script>
+  <link rel="stylesheet" href="/css/splash.css">
+</head>
+<body>
+  <!-- Before the app opens: looking for a new version, downloading and installing it (src/main.js, updateBeforeOpening) -->
+  <main class="splash">
+    <div class="pond" aria-hidden="true">
+      <svg class="pad" viewBox="0 0 140 34">
+        <path d="M70 17 L133.6 15.4 A64 15 0 1 1 127.5 10.6 Z"/>
+      </svg>
+      <span class="shade"></span>
+      <img class="frog" src="/brand/frog.svg" alt="" width="104" height="95">
+    </div>
+    <p id="status" class="status" role="status">Procurando atualizações</p>
+    <progress id="bar" class="bar" max="100" value="0" hidden></progress>
+    <p id="detail" class="detail"></p>
+    <button id="skip" class="skip" type="button" hidden>Abrir e atualizar depois</button>
+  </main>
+  <script src="/js/splash.js"></script>
+</body>
+</html>

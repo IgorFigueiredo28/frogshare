@@ -9,6 +9,11 @@
   <link rel="stylesheet" href="/css/host.css">
 </head>
 <body>
+  <!-- The window's title bar on Windows (.title-bar in host.css); Windows draws its buttons beside it -->
+  <div class="title-bar" aria-hidden="true">
+    <img src="/brand/icon-small.svg" alt="">
+    <span>FrogShare</span>
+  </div>
   <header class="app-top">
     <span class="brand">
       <img src="/brand/icon.svg" alt="" width="32" height="32">
@@ -41,7 +46,6 @@
         <span id="update-text"></span>
         <progress id="update-progress" class="update-progress" max="100" value="0" hidden></progress>
       </span>
-      <button id="btn-update-later" type="button" class="btn btn-ghost" hidden>Agora não</button>
       <button id="btn-update" type="button" class="btn btn-secondary">Atualizar</button>
     </div>
 

@@ -1,0 +1,112 @@
+/* The splash before the app opens. It has its own few colors (the same as /brand/frog-theme.css) and the
+   system's font: the theme's fonts come from the network, and this window must show at once. */
+:root {
+  --bg: #F3F8EC;
+  --edge: #CFE2BD;
+  --text: #14301C;
+  --text-2: #43604B;
+  --accent: #247A36;
+  --track: #DCEBCB;
+  --pad: #9BD06B;
+  --pad-vein: #7FB955;
+  --shade: rgba(20, 48, 28, 0.22);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0B1A10;
+    --edge: #28462F;
+    --text: #E7F5E3;
+    --text-2: #A9C6AC;
+    --accent: #6CCB5F;
+    --track: #193222;
+    --pad: #2C6A36;
+    --pad-vein: #24582D;
+    --shade: rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0B1A10;
+  --edge: #28462F;
+  --text: #E7F5E3;
+  --text-2: #A9C6AC;
+  --accent: #6CCB5F;
+  --track: #193222;
+  --pad: #2C6A36;
+  --pad-vein: #24582D;
+  --shade: rgba(0, 0, 0, 0.35);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: transparent; overflow: hidden; }
+body {
+  font: 13px/1.4 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  color: var(--text);
+  user-select: none;
+  cursor: default;
+  /* The whole card moves the window */
+  -webkit-app-region: drag;
+}
+
+/* The window is transparent: this card is what shows, with its own rounded edge */
+.splash {
+  height: 100%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 24px 28px;
+  border: 1px solid var(--edge);
+  border-radius: 16px;
+  background: var(--bg);
+}
+
+/* The frog hops on a lily pad while the app works; its shadow shrinks as it goes up */
+.pond { position: relative; width: 150px; height: 128px; margin-bottom: 18px; }
+.pad { position: absolute; left: 5px; bottom: 0; width: 140px; height: 34px; fill: var(--pad); }
+.shade {
+  position: absolute; left: 39px; bottom: 9px; width: 72px; height: 14px;
+  border-radius: 50%; background: var(--shade);
+  animation: shade 1.3s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+.frog {
+  position: absolute; left: 23px; bottom: 12px; width: 104px; height: 95px;
+  transform-origin: 50% 100%;
+  animation: hop 1.3s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+@keyframes hop {
+  0%, 100% { transform: translateY(0) scale(1.05, 0.95); }
+  18% { transform: translateY(0) scale(0.96, 1.05); }
+  46% { transform: translateY(-28px) scale(1, 1); }
+  72% { transform: translateY(0) scale(1.04, 0.96); }
+  84% { transform: translateY(0) scale(0.99, 1.01); }
+}
+@keyframes shade {
+  0%, 18%, 72%, 100% { transform: scaleX(1); opacity: 1; }
+  46% { transform: scaleX(0.55); opacity: 0.5; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .frog, .shade { animation: none; }
+}
+
+.status { font-size: 15px; font-weight: 600; text-align: center; }
+.detail { min-height: 18px; margin-top: 6px; font-size: 12px; color: var(--text-2); text-align: center; }
+.detail:empty { visibility: hidden; }
+
+.bar {
+  appearance: none; display: block; width: 184px; height: 6px; margin-top: 12px;
+  border: 0; border-radius: 999px; overflow: hidden; background: var(--track);
+}
+.bar[hidden] { display: none; }
+.bar::-webkit-progress-bar { background: var(--track); }
+.bar::-webkit-progress-value { background: var(--accent); border-radius: 999px; transition: width 200ms linear; }
+
+.skip {
+  margin-top: 14px; padding: 6px 14px;
+  font: inherit; color: var(--text);
+  background: transparent; border: 1px solid var(--edge); border-radius: 999px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.skip:hover { background: var(--track); }
+.skip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.skip:disabled { opacity: 0.6; cursor: default; }
