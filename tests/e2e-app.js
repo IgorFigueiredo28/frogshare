@@ -126,8 +126,14 @@ app.whenReady().then(async () => {
     await evalApp(`window.fsTestSource = ${JSON.stringify(testId)}; navigator.mediaDevices.getDisplayMedia = async () => {
       if ((await window.electronAPI.getWindowState(window.fsTestSource))?.minimized) throw new DOMException('Could not start video source', 'NotReadableError');
       const c = document.createElement('canvas'); c.width = 960; c.height = 540; const g = c.getContext('2d');
-      // fsTestStill: a still screen, which sends no frames at all (like Windows Graphics Capture)
-      setInterval(() => { if (window.fsTestStill) return; g.fillStyle = '#FF8800'; g.fillRect(0, 0, 960, 540); g.fillStyle = '#FF8801'; g.fillRect((Date.now() / 10) % 900, 10, 4, 4); }, 33);
+      // fsTestStill: a still screen, which sends no frames at all (like Windows Graphics Capture).
+      // fsTestSlow: one small change every 700 ms, like a clock or a caret on a still screen
+      let lastSlow = 0;
+      setInterval(() => {
+        if (window.fsTestStill || (window.fsTestSlow && Date.now() - lastSlow < 700)) return;
+        lastSlow = Date.now();
+        g.fillStyle = '#FF8800'; g.fillRect(0, 0, 960, 540); g.fillStyle = '#FF8801'; g.fillRect((Date.now() / 10) % 900, 10, 4, 4);
+      }, 33);
       return c.captureStream(30);
     }; true`);
 
@@ -175,6 +181,51 @@ app.whenReady().then(async () => {
     check('tela parada: a câmera continua mexendo para quem assiste', still >= 20, `${still} quadros em 1,5 s`);
     await evalApp(`window.fsTestStill = false; setCamLayout({ x: 1, y: 1, w: 0.28 }); true`);
     await wait(800);
+
+    // A still screen sends no frames. Up to 1.8.5 a viewer who arrived then stayed on a black picture, and a
+    // screen that barely moved (a clock, a caret) counted as freezes: "Travando no PC de quem transmite".
+    // Without the camera, which redraws the picture by itself
+    await evalApp(`camToggle.checked = false; camToggle.dispatchEvent(new Event('change')); true`);
+    await untilApp(`!cam.track`, 5000);
+    const freezesNow = () => js(v1, `(async () => { let f = null; (await channels.get(selectedId).pc.getStats()).forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') f = r.freezeCount || 0; }); return f; })()`);
+    await evalApp(`window.fsTestSlow = true; true`);
+    await wait(3000);
+    const slowBefore = await freezesNow();
+    await wait(8000);
+    const slowFreezes = (await freezesNow()) - slowBefore;
+    const slowDiag = await js(v1, `diag.reason`);
+    check('tela que quase não mexe não conta travada para quem assiste', slowFreezes === 0 && slowDiag !== 'host-capture', `${slowFreezes} travadas em 8 s, aviso: ${slowDiag || 'nenhum'}`);
+    await evalApp(`window.fsTestSlow = false; window.fsTestStill = true; true`);
+    await wait(1500);
+    const late = viewer('late-' + Date.now());
+    late.loadURL(`${BASE}/s/${name}`).catch(() => {});
+    // The page counts as loading until its video has a frame, and until then only the debugger can read it
+    late.webContents.debugger.attach('1.3');
+    const lateLive = async () => (await late.webContents.debugger.sendCommand('Runtime.evaluate', { expression: `document.body?.dataset.state === 'live' && remoteVideo.videoWidth > 0`, returnByValue: true })).result?.value;
+    let lateOk = false;
+    for (let i = 0; i < 40 && !lateOk; i++) { await wait(250); lateOk = await lateLive().catch(() => false); }
+    check('tela parada: quem chega depois vê a imagem', lateOk);
+    late.destroy();
+    const repeatsBefore = await evalApp(`pipe.repeats`);
+    await wait(1000);
+    const repeated = (await evalApp(`pipe.repeats`)) - repeatsBefore;
+    await evalApp(`setGameOnCapture(true); true`);
+    await wait(600);
+    const gameBefore = await evalApp(`pipe.repeats`);
+    await wait(1500);
+    const gameRepeats = (await evalApp(`pipe.repeats`)) - gameBefore;
+    await evalApp(`setGameOnCapture(false); true`);
+    check('tela parada repete a imagem, menos com um jogo na captura', repeated >= 1 && gameRepeats === 0, `${repeated} em 1 s; com jogo, ${gameRepeats} em 1,5 s`);
+    // The quick pause shows at once on a still screen too, with no new frame to draw it on
+    await evalApp(`document.getElementById('btn-quick-pause').click(); true`);
+    await wait(1200);
+    const stillAway = await js(v1, SAMPLE(0.1, 0.1));
+    check('pausa rápida com a tela parada: o "já volto" aparece na hora', near(stillAway, [11, 26, 16], 25), JSON.stringify(stillAway));
+    await evalApp(`document.getElementById('btn-quick-pause').click(); true`);
+    await wait(1200);
+    check('pausa rápida com a tela parada: a imagem volta na hora', near(await js(v1, SAMPLE(0.45, 0.45)), [255, 136, 0], 60));
+    await evalApp(`window.fsTestStill = false; true`);
+    await wait(1500);
 
     // Names, removing, locking, reactions, data saver, health
     await js(v1, `setViewerName('Ana'); true`);

@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.5',
+        app_version: '1.8.6',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -1039,7 +1039,9 @@ async function isMinimizedWindow(sourceId) {
 // Downscaling and the fps cap happen here too, so the encoder never sees frames it would discard.
 const pipe = {
   inFrames: 0, outFrames: 0, busyMs: 0, srcW: 0, srcH: 0, outW: 0, outH: 0,
-  bursts: 0, pacerDropped: 0, maxGapMs: 0, longGaps: 0, maxQueue: 0
+  bursts: 0, pacerDropped: 0, maxGapMs: 0, longGaps: 0, maxQueue: 0,
+  // Frames that only repeat the last picture while the screen is still (see the worker's keepAlive)
+  repeats: 0
 };
 
 // With a game holding the GPU this pipeline stalls for tens of ms and then hands over the
@@ -1115,6 +1117,57 @@ let canvas = null, ctx = null, lastScreen = null, lastScreenAt = 0, lastOutAt = 
 // Direct capture: frames come one by one, and each one closed is reported back, because the helper's
 // texture behind it is only reused then. The one kept for the camera is a copy, so it can't hold a texture.
 let ackFrames = false, nativeCtl = null, copyCanvas = null, copyCtx = null;
+// A still screen sends no frames: Windows Graphics Capture and the direct capture only send changes. Then
+// the picture last drawn goes again, every 100 ms at first and slower the longer the screen stays still.
+// Whoever arrives gets a picture at once: with no frames coming, nothing could answer their request for
+// one, and they stayed on a black picture. And viewers don't count "freezes" on a screen that simply
+// isn't moving: up to 1.8.5 a clock or a caret on a still screen read as "Travando no PC de quem
+// transmite". Each step stays under the wait a viewer's browser counts as a freeze. Off while a game is
+// captured (host.js turns it off, see gameOnCapture): a game draws all the time, so a gap there is a real
+// stall and must show as one.
+let keepAlive = true, keepTimer = 0, stillSince = 0, lastSrcW = 0, lastSrcH = 0;
+function keepAliveWait() {
+  const still = performance.now() - stillSince;
+  return still < 4000 ? 100 : still < 14000 ? 250 : 500;
+}
+function armKeepAlive() {
+  clearTimeout(keepTimer);
+  keepTimer = 0;
+  if (keepAlive && canvas && lastOutAt) keepTimer = setTimeout(repeatFrame, keepAliveWait());
+}
+function stopKeepAlive() {
+  keepAlive = false;
+  clearTimeout(keepTimer);
+  keepTimer = 0;
+}
+// What the canvas holds now goes out as one more frame (nothing is drawn)
+function emitCanvas(repeat) {
+  const now = performance.now();
+  const outTs = Math.max(lastOutTs + Math.round((now - lastOutAt) * 1000), lastOutTs + 1000);
+  const out = new VideoFrame(canvas, { timestamp: outTs });
+  lastOutTs = outTs;
+  lastOutAt = now;
+  self.postMessage({ frame: out, repeat, read: 0, bursts: 0, longGaps: 0, maxGap: 0, drawMs: 0, srcW: lastSrcW, srcH: lastSrcH, outW: canvas.width, outH: canvas.height, camRect }, [out]);
+}
+// The screen under the quick pause's card: the newest frame that came while it was up (or the picture from
+// just before), drawn again the moment the card comes off. On a still screen no new frame would come to
+// replace the card, and viewers kept seeing "já volto" after the pause had ended.
+let underCard = null, underCtx = null, underValid = false;
+function keepUnderCard(src, w, h) {
+  if (!underCard) {
+    underCard = new OffscreenCanvas(w, h);
+    underCtx = underCard.getContext('2d', { alpha: false });
+  }
+  if (underCard.width !== w || underCard.height !== h) { underCard.width = w; underCard.height = h; }
+  underCtx.drawImage(src, 0, 0, w, h);
+  underValid = true;
+}
+function repeatFrame() {
+  keepTimer = 0;
+  if (!keepAlive || !canvas || !lastOutAt) return;
+  emitCanvas(true);
+  armKeepAlive();
+}
 function closeFrame(frame) {
   const ts = frame.timestamp;
   frame.close();
@@ -1208,6 +1261,7 @@ function render(src, ts, stats) {
     ctx.imageSmoothingQuality = 'high';
   }
   if (away && card) {
+    keepUnderCard(src, w, h);
     drawCard(ctx, w, h);
     camRect = null;
   } else {
@@ -1220,6 +1274,10 @@ function render(src, ts, stats) {
   lastOutTs = outTs;
   lastOutAt = performance.now();
   self.postMessage({ frame: out, ...stats, drawMs: lastOutAt - t0, srcW: src.displayWidth, srcH: src.displayHeight, outW: w, outH: h, camRect }, [out]);
+  lastSrcW = src.displayWidth;
+  lastSrcH = src.displayHeight;
+  stillSince = lastOutAt;
+  armKeepAlive();
 }
 self.onmessage = async (e) => {
   const d = e.data;
@@ -1238,6 +1296,24 @@ self.onmessage = async (e) => {
   if (d.card) { if (card) card.close(); card = d.card; }
   if ('camLayout' in d) camLayout = d.camLayout;
   if ('cam' in d) { if (d.cam) readCam(d.cam); else stopCam(); }
+  if ('keepAlive' in d) { keepAlive = !!d.keepAlive; armKeepAlive(); }
+  // The quick pause shows at once, even on a still screen that sends no frame to draw it on, and the
+  // screen comes back the same way
+  if (('away' in d || d.card) && away && card && canvas && lastOutAt) {
+    if (!underValid) keepUnderCard(canvas, canvas.width, canvas.height);
+    drawCard(ctx, canvas.width, canvas.height);
+    camRect = null;
+    emitCanvas(false);
+    stillSince = lastOutAt;
+    armKeepAlive();
+  } else if ('away' in d && !away && underValid && canvas && lastOutAt) {
+    ctx.drawImage(underCard, 0, 0, canvas.width, canvas.height);
+    drawCam(ctx, canvas.width, canvas.height);
+    underValid = false;
+    emitCanvas(false);
+    stillSince = lastOutAt;
+    armKeepAlive();
+  }
   if (!d.readable && !d.native) return;
   let readable = d.readable;
   if (d.native) {
@@ -1274,8 +1350,10 @@ self.onmessage = async (e) => {
       lastScreenAt = t0;
       if (lastScreen !== frame) closeFrame(frame);
     }
+    stopKeepAlive();
     self.postMessage({ done: true });
   } catch (err) {
+    stopKeepAlive();
     self.postMessage({ done: true, error: err.message });
   }
   if (lastScreen) { lastScreen.close(); lastScreen = null; }
@@ -1305,6 +1383,7 @@ function gpuBackedTrack(source) {
     if ('ack' in m) { source.ack(m.ack); return; }
     if (m.frame) {
       pipe.inFrames += m.read;
+      if (m.repeat) pipe.repeats++;
       pipe.bursts += m.bursts;
       pipe.longGaps += m.longGaps;
       if (m.maxGap > pipe.maxGapMs) pipe.maxGapMs = m.maxGap;
@@ -2299,7 +2378,8 @@ function pipelineRates() {
     longGaps: pipe.longGaps - lastPipe.longGaps,
     maxGapMs: Math.round(pipe.maxGapMs),
     pacerDropped: pipe.pacerDropped - lastPipe.pacerDropped,
-    maxQueue: pipe.maxQueue
+    maxQueue: pipe.maxQueue,
+    repeats: pipe.repeats - lastPipe.repeats
   };
   pipe.maxGapMs = 0;
   pipe.maxQueue = 0;
@@ -2373,6 +2453,8 @@ async function reportQuality(samples, pipeline) {
     pipeline,
     mode: sfu.active ? 'sfu' : 'p2p',
     capture: captureLabel() === 'native' ? 'native' : fastCapture.active ? 'wgc' : 'dxgi',
+    source: currentSource.isScreen ? 'screen' : 'window',
+    game: gameOnCapture,
     os: health?.os || null,
     appCpu: health?.cpu || null,
     gpu: health?.gpu || null,
@@ -2385,7 +2467,7 @@ async function reportQuality(samples, pipeline) {
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.5', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.6', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -3608,6 +3690,15 @@ window.electronAPI.onPrivacyHotkey?.(toggleQuickPause);
 // the capture helper's foreground watcher (which runs only then).
 let currentGame = null;
 const fgWatch = { source: null, supported: false };
+// Whether a known game is what's being captured: its window, or on a whole screen the game last seen in
+// front on it. A game draws all the time, so the pipeline's still-screen repeats stay off for it (a gap
+// there is a stall that viewers really see, and the numbers must keep showing it).
+let gameOnCapture = false;
+function setGameOnCapture(on) {
+  if (gameOnCapture === !!on) return;
+  gameOnCapture = !!on;
+  currentWorker()?.postMessage({ keepAlive: !gameOnCapture });
+}
 function setGame(name) {
   if (currentGame === name) return;
   currentGame = name;
@@ -3621,11 +3712,12 @@ function onForeground(fg) {
   if (!isStreaming || !fgWatch.source || !fg?.onCaptured) return;
   const name = gameNameFor(fg.exe);
   if (name) setGame(name);
+  setGameOnCapture(!!name);
 }
 window.electronAPI.onForeground?.(onForeground);
 
 function syncForegroundWatch() {
-  const want = fgWatch.supported && isStreaming && currentSource.isScreen && gameNameToggle.checked;
+  const want = fgWatch.supported && isStreaming && currentSource.isScreen;
   const source = want ? currentSource.id : null;
   if (source === fgWatch.source) return;
   fgWatch.source = source;
@@ -3639,10 +3731,12 @@ gameNameToggle.addEventListener('change', () => {
 });
 async function updateGameFromSource() {
   // A whole screen: named once the watcher sees a known game in front
-  if (currentSource.isScreen) { setGame(null); return; }
+  if (currentSource.isScreen) { setGame(null); setGameOnCapture(false); return; }
   const id = currentSource.id;
   const owner = id ? await window.electronAPI.getWindowOwner(id).catch(() => null) : null;
-  if (currentSource.id === id) setGame(owner ? gameNameFor(owner.name) : null);
+  if (currentSource.id !== id) return;
+  setGame(owner ? gameNameFor(owner.name) : null);
+  setGameOnCapture(!!(owner && gameNameFor(owner.name)));
 }
 
 // ======== Camera in a corner ========
@@ -3692,6 +3786,7 @@ function attachCam(worker) {
   }
 }
 function attachWorkerExtras(worker) {
+  worker.postMessage({ keepAlive: !gameOnCapture });
   if (privacyAway()) sendAwayState(worker);
   if (cam.track) attachCam(worker);
 }
@@ -3894,6 +3989,7 @@ function stopLiveExtras() {
   applyHotkey();
   window.electronAPI.setAway?.(false);
   currentGame = null;
+  gameOnCapture = false;
   lowViewers.clear();
   viewerList = [];
   renderViewerList();

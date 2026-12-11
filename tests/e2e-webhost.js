@@ -31,6 +31,18 @@ const FAKE_STILL = `navigator.mediaDevices.getDisplayMedia = async () => {
   g.fillStyle = '#1f6f8f'; g.fillRect(0, 0, 640, 360);
   return c.captureStream(30);
 }; true`;
+// A screen that moves and then barely moves (window.fsSlow): one small change every 700 ms, like a clock or
+// a caret. The change from moving to still is what viewers counted as freezes
+const FAKE_SLOW = `navigator.mediaDevices.getDisplayMedia = async () => {
+  const c = document.createElement('canvas'); c.width = 640; c.height = 360; const g = c.getContext('2d');
+  let last = 0;
+  setInterval(() => {
+    if (window.fsSlow && Date.now() - last < 700) return;
+    last = Date.now();
+    g.fillStyle = '#1f6f8f'; g.fillRect(0, 0, 640, 360); g.fillStyle = '#1f6f90'; g.fillRect((Date.now() / 10) % 600, 10, 4, 4);
+  }, 33);
+  return c.captureStream(30);
+}; true`;
 // Stands in for the camera: a small canvas
 const FAKE_CAMERA = `navigator.mediaDevices.getUserMedia = async () => {
   const c = document.createElement('canvas'); c.width = 320; c.height = 180; const g = c.getContext('2d');
@@ -204,6 +216,28 @@ app.whenReady().then(async () => {
     check('tela parada: quem chega depois vê a imagem mesmo assim', await until(sv, watching, 12000), await js(sv, `document.body.dataset.state + ' ' + remoteVideo.videoWidth`));
     still.destroy();
     sv.destroy();
+
+    // A screen that barely moves: no freezes counted, no "Travando no PC de quem transmite"
+    const slow = mk('whl-' + Date.now());
+    await slow.loadURL(BASE + '/transmitir');
+    await until(slow, `document.body.dataset.state === 'setup' && !!document.getElementById('wh-link-text').textContent.match(/\\/s\\//)`, 5000);
+    await js(slow, FAKE_SLOW);
+    await js(slow, `document.getElementById('wh-start').click(); true`);
+    await until(slow, `document.body.dataset.state === 'live'`, 10000);
+    const slowLink = await js(slow, `document.getElementById('wh-link').value`);
+    const slv = mk('whlv-' + Date.now());
+    await slv.loadURL(slowLink);
+    await until(slv, watching, 12000);
+    await wait(3000);
+    const freezeCount = `(async () => { let f = null; (await channels.get(selectedId).pc.getStats()).forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') f = r.freezeCount || 0; }); return f; })()`;
+    const slowBefore = await js(slv, freezeCount);
+    await js(slow, `window.fsSlow = true; true`);
+    await wait(8000);
+    const slowFreezes = (await js(slv, freezeCount)) - slowBefore;
+    const slowDiag = await js(slv, `diag.reason`);
+    check('tela que quase não mexe não conta travada para quem assiste', slowFreezes === 0 && slowDiag !== 'host-capture', `${slowFreezes} travadas em 8 s, aviso: ${slowDiag || 'nenhum'}`);
+    slow.destroy();
+    slv.destroy();
 
     // ======== Three viewers: one copy to the media server (a stand-in), direct for whoever can't reach it ========
     const big = mk('whb-' + Date.now());

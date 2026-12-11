@@ -137,11 +137,19 @@ function refreshNow() {
   else if (lastScreen) render(lastScreen, null);
 }
 
-// A still screen sends nothing: once a second the last picture goes again, so whoever arrives gets it
+// A still screen sends nothing. The last picture goes again, every 100 ms at first and slower the longer
+// the screen stays still: whoever arrives gets it, and viewers don't count "freezes" on a screen that barely
+// moves (until 1.8.6 a clock or a caret there read as "Travando no PC de quem transmite"). Each step stays
+// under the wait a viewer's browser counts as a freeze. Unlike the app, a page can't tell a game from
+// anything else, so this is always on.
+function keepAliveWait() {
+  const still = performance.now() - lastScreenAt;
+  return still < 4000 ? 100 : still < 14000 ? 250 : 500;
+}
 setInterval(() => {
-  if (!ctx || performance.now() - lastOutAt < 1000) return;
+  if (!ctx || performance.now() - lastOutAt < keepAliveWait()) return;
   refreshNow();
-}, 250);
+}, 50);
 
 async function readScreen(readable, width, height) {
   if (screenReader) screenReader.cancel().catch(() => {});

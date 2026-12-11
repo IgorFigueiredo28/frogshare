@@ -55,7 +55,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: context || null,
         room_id: roomId,
-        app_version: '1.8.5',
+        app_version: '1.8.6',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -629,6 +629,8 @@ function setDataSaver(on) {
 
 // What each streamer's PC reports every few seconds: capture fps, the target and what limits it
 const hostHealth = new Map();
+// The selected streamer's report, if it's recent enough to describe now
+const freshHostHealth = () => { const h = selectedId && hostHealth.get(selectedId); return h && Date.now() - h.at < 20000 ? h : null; };
 socket.on('host-health', (h = {}) => {
   if (h.hostId) hostHealth.set(h.hostId, { fps: h.fps, target: h.target, limit: h.limit, away: !!h.away, at: Date.now() });
 });
@@ -1337,6 +1339,9 @@ function flushTelemetry() {
     visible: !document.hidden,
     // What the stutter explanation said at the end of this minute, to check it against the field data
     diag: diag.reason,
+    // The streamer's own count of captured frames per second (apps from 1.7), to tell a PC that struggles
+    // from a screen that barely moves
+    hostFps: freshHostHealth()?.fps ?? null,
     dataSaver
   });
   resetAgg();
@@ -1437,7 +1442,7 @@ function reportViewerStats(context) {
     fetch('/api/errors', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: 'viewer-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.5', user_agent: navigator.userAgent })
+      body: JSON.stringify({ source: 'viewer-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.6', user_agent: navigator.userAgent })
     }).catch(() => {});
   } catch {}
 }
