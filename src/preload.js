@@ -51,7 +51,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   openDownload: (url) => ipcRenderer.invoke('open-download', url),
   downloadUpdate: () => ipcRenderer.invoke('download-update'),
-  installUpdate: () => ipcRenderer.invoke('install-update'),
+  installUpdate: (options) => ipcRenderer.invoke('install-update', options),
   onUpdateProgress: (callback) => {
     ipcRenderer.on('update-progress', (_, progress) => callback(progress));
   },

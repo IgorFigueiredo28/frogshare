@@ -41,7 +41,7 @@ function reportMainError(message, stack, context) {
         message: String(message).slice(0, 2000),
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: context || null,
-        app_version: '1.8.4'
+        app_version: '1.8.5'
       })
     }).catch(() => {});
   } catch {}
@@ -85,9 +85,12 @@ function deliverInvite(invite) {
   mainWindow.focus();
   mainWindow.webContents.send('group-invite', invite);
 }
-// FROGSHARE_MULTI=1 (dev only) runs a second copy with its own profile, to test a group on one PC
+// FROGSHARE_MULTI=1 (dev only) runs a second copy with its own profile, to test a group on one PC.
+// FS_USERDATA=<folder> (dev only) runs with that profile, so a test can prepare it first (tests/e2e-update.js).
 if (isDev && process.env.FROGSHARE_MULTI === '1') {
   app.setPath('userData', path.join(app.getPath('userData'), `instance-${process.pid}`));
+} else if (isDev && process.env.FS_USERDATA) {
+  app.setPath('userData', process.env.FS_USERDATA);
 } else if (!app.requestSingleInstanceLock()) {
   app.exit(0);
 } else {
@@ -555,6 +558,7 @@ app.on('web-contents-created', (event, contents) => {
 if (process.platform === 'win32') app.setAppUserModelId(isDev ? 'com.screenshare.app.dev' : 'com.screenshare.app');
 
 app.whenReady().then(async () => {
+  if (await installReadyUpdateAtLaunch()) return;
   loadOverlayPrefs();
   // Only what the app uses: screen capture and the clipboard (copy link). Everything else is refused.
   const allowed = new Set(['media', 'display-capture', 'clipboard-sanitized-write', 'clipboard-read']);
@@ -1096,6 +1100,16 @@ ipcMain.handle('open-download', (event, url) => {
 let downloadedUpdate = null;
 let updateDownload = null;
 let installerLaunched = false;
+// FS_UPDATE_TEST=1 (dev only) lets a dev run install what its SIGNAL_SERVER offers, kept in FS_UPDATE_DIR: the
+// update test serves a stand-in installer that only writes down how it was started (tests/e2e-update.js)
+const updateTest = isDev && process.env.FS_UPDATE_TEST === '1';
+const canInstallUpdates = process.platform === 'win32' && (!isDev || updateTest);
+const updateDir = () => (updateTest && process.env.FS_UPDATE_DIR) || path.join(app.getPath('temp'), 'FrogShare-update');
+const installerFile = (version) => path.join(updateDir(), `FrogShare-Setup-${version}.exe`);
+// --updated is what the installer expects from an update: the running app gets to close by itself, with no
+// "FrogShare is open" question, and the shortcuts stay as they are. --force-run opens the new version after.
+const UPDATE_ARGS = ['--updated', '/S'];
+const UPDATE_REOPEN_ARGS = [...UPDATE_ARGS, '--force-run'];
 // Some PCs never let the downloaded installer start: an antivirus, or Windows' own app control, refusing an
 // unsigned program from the temp folder ("spawn UNKNOWN", seen from 1.4.4, 1.6.1 and 1.7.3, whose updates
 // then never installed). That is remembered here, so the next launch offers the download in the browser.
@@ -1157,13 +1171,13 @@ async function downloadUpdate() {
   if (!latest.version || !versionOlder(app.getVersion(), latest.version)) throw new Error('já está na versão mais recente');
   if (!latest.sha512 || !latest.size) throw new Error('essa versão ainda não tem verificação publicada');
 
-  const dir = path.join(app.getPath('temp'), 'FrogShare-update');
-  const file = path.join(dir, `FrogShare-Setup-${latest.version}.exe`);
-  fs.mkdirSync(dir, { recursive: true });
+  if (!/^\d+\.\d+\.\d+$/.test(latest.version)) throw new Error('versão publicada inválida');
+  const file = installerFile(latest.version);
+  fs.mkdirSync(updateDir(), { recursive: true });
 
   // A finished download from an earlier attempt is reused if it still checks out
   if (fs.existsSync(file) && fs.statSync(file).size === latest.size && await hashFile(file) === latest.sha512) {
-    return { version: latest.version, file };
+    return rememberReadyUpdate(latest, file);
   }
 
   const res = await fetchDriveFile(latest.url);
@@ -1194,6 +1208,12 @@ async function downloadUpdate() {
     fs.rmSync(file, { force: true });
     throw new Error('o arquivo baixado não confere com a versão publicada');
   }
+  return rememberReadyUpdate(latest, file);
+}
+
+// The next launch installs it before opening (installReadyUpdateAtLaunch), checking the hash again
+function rememberReadyUpdate(latest, file) {
+  try { fs.writeFileSync(updateReadyFile(), JSON.stringify({ version: latest.version, size: latest.size, sha512: latest.sha512 })); } catch {}
   return { version: latest.version, file };
 }
 
@@ -1206,7 +1226,7 @@ ipcMain.handle('download-update', async () => {
     downloadedUpdate = await updateDownload;
     // Closing the app still tries the silent install; the banner points to the browser meanwhile
     if (installBlockedFor(downloadedUpdate.version)) return { ok: false, error: INSTALL_BLOCKED_MSG, version: downloadedUpdate.version };
-    return { ok: true, version: downloadedUpdate.version };
+    return { ok: true, version: downloadedUpdate.version, tries: autoInstallTries(downloadedUpdate.version) };
   } catch (err) {
     reportMainError('Update download failed: ' + err.message, err.stack);
     return { ok: false, error: err.message };
@@ -1215,9 +1235,11 @@ ipcMain.handle('download-update', async () => {
   }
 });
 
-ipcMain.handle('install-update', async () => {
+// auto: the banner's countdown ran out (maybeAutoInstall in host.js), so nothing is asked
+ipcMain.handle('install-update', async (event, { auto = false } = {}) => {
   if (!downloadedUpdate) return { ok: false, error: 'nenhuma atualização baixada' };
-  if (isDev) return { ok: false, error: 'só dá para instalar pelo app instalado' };
+  if (!canInstallUpdates) return { ok: false, error: 'só dá para instalar pelo app instalado' };
+  if (streamStatus.streaming && auto) return { ok: false, cancelled: true };
   if (streamStatus.streaming) {
     const { response } = await dialog.showMessageBox(mainWindow, {
       type: 'question',
@@ -1230,8 +1252,9 @@ ipcMain.handle('install-update', async () => {
     });
     if (response !== 0) return { ok: false, cancelled: true };
   }
-  // /S installs silently; --force-run reopens the app when it's done
-  if (!(await launchInstaller(['/S', '--force-run']))) return { ok: false, error: INSTALL_BLOCKED_MSG };
+  if (auto) countAutoInstallTry(downloadedUpdate.version);
+  if (!(await launchInstaller(UPDATE_REOPEN_ARGS))) return { ok: false, error: INSTALL_BLOCKED_MSG };
+  notifyUpdating(downloadedUpdate.version);
   setTimeout(() => app.quit(), 300);
   return { ok: true };
 });
@@ -1276,8 +1299,71 @@ function launchInstaller(args) {
 // A downloaded update installs itself when the app is closed, so nobody has to click anything.
 // No --force-run here: the person chose to close the app, so it stays closed until reopened.
 app.on('will-quit', () => {
-  if (downloadedUpdate && !isDev && process.platform === 'win32') launchInstaller(['/S']);
+  if (downloadedUpdate && canInstallUpdates) launchInstaller(UPDATE_ARGS);
 });
+
+// ======== Update on launch ========
+// An update downloaded earlier and not installed on close (Windows shutting down, say) goes in the moment the
+// app is opened, before any window: the installer opens the new version by itself a few seconds later.
+// Two automatic tries per version: if the app still comes back on the old one, the banner's button is left.
+const updateReadyFile = () => path.join(app.getPath('userData'), 'update-ready.json');
+const updateTriesFile = () => path.join(app.getPath('userData'), 'update-tries.json');
+const readJsonFile = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+
+function autoInstallTries(version) {
+  const tries = readJsonFile(updateTriesFile());
+  return tries?.version === version ? tries.count || 0 : 0;
+}
+function countAutoInstallTry(version) {
+  try { fs.writeFileSync(updateTriesFile(), JSON.stringify({ version, count: autoInstallTries(version) + 1 })); } catch {}
+}
+
+// Already on that version (or a newer one): its installer and notes only take up space
+function forgetAppliedUpdates() {
+  const ready = readJsonFile(updateReadyFile());
+  if (ready && !versionOlder(app.getVersion(), ready.version)) {
+    for (const file of [updateReadyFile(), updateTriesFile()]) fs.rmSync(file, { force: true });
+  }
+  try {
+    for (const name of fs.readdirSync(updateDir())) {
+      const version = name.match(/^FrogShare-Setup-(\d+\.\d+\.\d+)\.exe$/)?.[1];
+      if (version && !versionOlder(app.getVersion(), version)) fs.rmSync(path.join(updateDir(), name), { force: true });
+    }
+  } catch {}
+}
+
+// Resolves true when the installer started and this launch ends here
+async function installReadyUpdateAtLaunch() {
+  if (!canInstallUpdates) return false;
+  forgetAppliedUpdates();
+  const ready = readJsonFile(updateReadyFile());
+  if (!ready || !/^\d+\.\d+\.\d+$/.test(ready.version || '') || !versionOlder(app.getVersion(), ready.version)) return false;
+  // Opened from a group invite: that comes first; the update goes in on close or at the next launch
+  if (pendingInvite || installBlockedFor(ready.version) || autoInstallTries(ready.version) >= 2) return false;
+  const file = installerFile(ready.version);
+  try {
+    if (fs.statSync(file).size !== ready.size || await hashFile(file) !== ready.sha512) throw new Error('changed');
+  } catch {
+    // Gone (a disk cleanup) or no longer the file that was checked: it gets downloaded again
+    for (const f of [updateReadyFile(), file]) fs.rmSync(f, { force: true });
+    return false;
+  }
+  countAutoInstallTry(ready.version);
+  downloadedUpdate = { version: ready.version, file };
+  if (!(await launchInstaller(UPDATE_REOPEN_ARGS))) return false;
+  notifyUpdating(ready.version);
+  setTimeout(() => app.quit(), 500);
+  return true;
+}
+
+// Between this app closing and the new one opening nothing is on screen, so Windows says what's going on.
+// Not in development runs: the toast, and its sound, would come up during the tests.
+function notifyUpdating(version) {
+  if (isDev || !Notification.isSupported()) return;
+  try {
+    new Notification({ title: 'Atualizando o FrogShare', body: `Instalando a versão ${version}. Ele abre de novo sozinho em alguns segundos.` }).show();
+  } catch {}
+}
 
 // A system notification reaches the host while a game has the screen, without taking focus
 ipcMain.handle('notify', (event, { title, body } = {}) => {

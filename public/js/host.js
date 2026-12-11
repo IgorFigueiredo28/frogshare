@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.4',
+        app_version: '1.8.5',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -2385,7 +2385,7 @@ async function reportQuality(samples, pipeline) {
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.4', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.5', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -2959,8 +2959,12 @@ function versionOlder(a, b) {
 const updateText = document.getElementById('update-text');
 const updateProgress = document.getElementById('update-progress');
 const btnUpdate = document.getElementById('btn-update');
+const btnUpdateLater = document.getElementById('btn-update-later');
 
 function offerBrowserDownload(latest, message) {
+  stopAutoInstall();
+  autoInstall.version = null;
+  btnUpdateLater.hidden = true;
   updateText.textContent = message;
   updateProgress.hidden = true;
   btnUpdate.disabled = false;
@@ -2969,8 +2973,72 @@ function offerBrowserDownload(latest, message) {
 }
 
 let updateStarted = false;
+let latestUpdate = null;
+
+// A downloaded update goes in by itself while nobody would lose anything: this window in front, nothing live,
+// starting or joining a group. The banner counts down first, with a way out. Otherwise it waits for such a
+// moment, for the app being closed, or for the next launch (main installs it then, before any window).
+const autoInstall = { version: null, allowed: false, declined: false, timer: null, watch: null, left: 0 };
+const AUTO_INSTALL_SECS = 10;
+const busyForUpdate = () => isStreaming || starting || !!group.guestRoom;
+
+function showUpdateReady() {
+  btnUpdateLater.hidden = true;
+  updateText.textContent = `Versão ${autoInstall.version} baixada. Ela entra sozinha quando você fechar ou abrir o FrogShare de novo.`;
+  btnUpdate.disabled = false;
+  btnUpdate.textContent = 'Reiniciar agora';
+  btnUpdate.onclick = () => installUpdateNow(false);
+}
+
+function maybeAutoInstall() {
+  if (!autoInstall.version || !autoInstall.allowed || autoInstall.declined || autoInstall.timer || !windowFocused || busyForUpdate()) return;
+  autoInstall.left = AUTO_INSTALL_SECS;
+  btnUpdateLater.hidden = false;
+  btnUpdate.onclick = () => { stopAutoInstall(); installUpdateNow(false); };
+  const tick = () => {
+    if (!windowFocused || busyForUpdate()) return stopAutoInstall();
+    if (autoInstall.left <= 0) {
+      stopAutoInstall();
+      installUpdateNow(true);
+      return;
+    }
+    updateText.textContent = `Versão ${autoInstall.version} baixada. O FrogShare reinicia para atualizar em ${autoInstall.left} s.`;
+    autoInstall.left -= 1;
+  };
+  tick();
+  autoInstall.timer = setInterval(tick, 1000);
+}
+
+function stopAutoInstall() {
+  if (!autoInstall.timer) return;
+  clearInterval(autoInstall.timer);
+  autoInstall.timer = null;
+  showUpdateReady();
+}
+
+btnUpdateLater.addEventListener('click', () => {
+  autoInstall.declined = true;
+  stopAutoInstall();
+});
+window.electronAPI.onWindowFocus((focused) => { if (focused) maybeAutoInstall(); });
+
+async function installUpdateNow(auto) {
+  btnUpdate.disabled = true;
+  btnUpdateLater.hidden = true;
+  // A failure in the app's own process still ends in the browser download, never in a stuck button
+  const install = await window.electronAPI.installUpdate({ auto }).catch(() => ({ ok: false, error: 'o instalador não abriu' }));
+  if (install.ok) {
+    updateText.textContent = `Atualizando para a versão ${autoInstall.version}. O FrogShare abre de novo sozinho.`;
+    btnUpdate.textContent = 'Instalando…';
+  } else if (install.cancelled) {
+    showUpdateReady();
+  } else {
+    offerBrowserDownload(latestUpdate, `Não deu para instalar por aqui (${install.error}).`);
+  }
+}
 
 async function startUpdate(latest) {
+  latestUpdate = latest;
   updateStarted = true;
   btnUpdate.disabled = true;
   btnUpdate.textContent = 'Baixando…';
@@ -2984,21 +3052,13 @@ async function startUpdate(latest) {
     return;
   }
   updateProgress.hidden = true;
-  updateText.textContent = `Versão ${result.version} baixada. Ela é instalada sozinha quando você fechar o FrogShare.`;
-  btnUpdate.disabled = false;
-  btnUpdate.textContent = 'Reiniciar agora';
-  btnUpdate.onclick = async () => {
-    btnUpdate.disabled = true;
-    // A failure in the app's own process still ends in the browser download, never in a stuck button
-    const install = await window.electronAPI.installUpdate().catch(() => ({ ok: false, error: 'o instalador não abriu' }));
-    if (install.ok) {
-      btnUpdate.textContent = 'Instalando…';
-    } else if (install.cancelled) {
-      btnUpdate.disabled = false;
-    } else {
-      offerBrowserDownload(latest, `Não deu para instalar por aqui (${install.error}).`);
-    }
-  };
+  autoInstall.version = result.version;
+  // Two automatic tries already, and this is still the old version: from now on only the button installs it
+  autoInstall.allowed = (result.tries || 0) < 2;
+  showUpdateReady();
+  // Checked again every few seconds: a stream that ends, a group left
+  autoInstall.watch = autoInstall.watch || setInterval(maybeAutoInstall, 3000);
+  maybeAutoInstall();
 }
 
 window.electronAPI.onUpdateProgress(({ received, total }) => {
