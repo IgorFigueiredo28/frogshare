@@ -181,8 +181,17 @@ app.whenReady().then(async () => {
     // The switch, while live: off goes to Chromium's capture (here the blue canvas), on comes back
     await evalApp(`(() => { const el = document.getElementById('native-capture'); el.checked = false; el.dispatchEvent(new Event('change')); return true; })()`);
     check('desligar a captura direta ao vivo troca para a do Chromium', await untilApp(`isStreaming && !localStream.getVideoTracks()[0].sourceTrack?.native`, 8000));
-    await wait(2500);
-    check('quem assiste vê a outra captura (azul)', near(await js(v1, SAMPLE(0.5, 0.5)), BLUE, 45), JSON.stringify(await js(v1, SAMPLE(0.5, 0.5))));
+    // How long the new picture takes to reach the viewer, and what the new pipeline did meanwhile. Usually
+    // ~260 ms; one sample 2.5 s later failed now and then on this PC, with 1.8.7 too (one switch took 3.2 s)
+    const switchAt = Date.now();
+    const pipeAt = await evalApp(`({ ...pipe })`);
+    const isBlue = `((c) => !!c && Math.abs(c[0] - ${BLUE[0]}) <= 45 && Math.abs(c[1] - ${BLUE[1]}) <= 45 && Math.abs(c[2] - ${BLUE[2]}) <= 45)(${SAMPLE(0.5, 0.5)})`;
+    const blue = await until(v1, isBlue, 8000);
+    const switchMs = Date.now() - switchAt;
+    const pipeNow = await evalApp(`({ ...pipe })`);
+    const moved = ['inFrames', 'outFrames', 'skipped', 'pacerDropped', 'writes'].map(k => `${k} ${(pipeNow[k] || 0) - (pipeAt[k] || 0)}`).join(', ');
+    check('quem assiste vê a outra captura (azul)', blue && switchMs <= 5000,
+      `${switchMs} ms; ${JSON.stringify(await js(v1, SAMPLE(0.5, 0.5)))} ${await js(v1, `remoteVideo.videoWidth + 'x' + remoteVideo.videoHeight`)}; ${moved}`);
     check('o capturador de tela fecha', await (async () => { for (let i = 0; i < 16; i++) { if (!screenHelpers(devApp.pid).length) return true; await wait(250); } return false; })());
     check('e a captura de 1 fps fecha junto', await untilApp(`window.fsKeeper.getVideoTracks()[0].readyState === 'ended'`, 4000));
     await evalApp(`(() => { const el = document.getElementById('native-capture'); el.checked = true; el.dispatchEvent(new Event('change')); return true; })()`);

@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.7',
+        app_version: '1.8.8',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -820,10 +820,18 @@ function targetSize(w, h) {
   return { w: Math.round(w * s / 2) * 2, h: Math.round(h * s / 2) * 2 };
 }
 
-// The fps in use: the preset's, or 30 while the PC can't keep up with 60 (see "Load" below)
-const autoFps = { active: false, overTicks: 0, retryAt: 0, backoffMs: 3 * 60000, lastOffAt: 0 };
-const effFps = () => (autoFps.active ? Math.min(30, quality.fps) : quality.fps);
+// The fps in use: the preset's, or a step lower while the PC can't keep up (see "Load" below). cap is that
+// step (60 or 30); a cap left unset means 30.
+const autoFps = { active: false, cap: 0, overTicks: 0, retryAt: 0, backoffMs: 3 * 60000, lastOffAt: 0 };
+const effFps = () => (autoFps.active ? Math.min(autoFps.cap || 30, quality.fps) : quality.fps);
 const workerQuality = () => ({ ...quality, fps: effFps() });
+// What a Chromium capture is asked for: twice what the stream sends, and the worker keeps the frames it needs
+// (see its tokens). Chromium passes a frame only if it comes at least 1/fps after the last one it passed, so
+// asking for exactly the stream's fps halved a game a little faster than it: 60 fps with a game at 64 went
+// out as 32 (a live session), and 30 fps as 21. At twice the stream's fps even the worst case, a game just
+// faster than that, still fills the stream. A window redrawn at 240 Hz came through at 240 when asked for 240
+// (measured 2026-12-12), so 120 fps asks for 240. The direct capture sends at the stream's fps by itself.
+const captureFps = (source) => (source?.native ? effFps() : Math.min(240, Math.max(90, effFps() * 2)));
 
 // Bits per pixel for fast-moving game content on H264; at 30fps each frame needs more bits
 function presetBitrate() {
@@ -832,9 +840,11 @@ function presetBitrate() {
     pipe.srcH || Math.round(screen.height * devicePixelRatio)
   );
   // Bits per pixel per frame. At 0.075 (9.3 Mbps for 1080p60) the encoder sat at the cap in nearly
-  // every session, so fast motion in games turned to blocks; 0.1 gives 1080p60 12.4 Mbps.
+  // every session, so fast motion in games turned to blocks; 0.1 gives 1080p60 12.4 Mbps. At 120 fps each
+  // frame moves half as far from the last one, so about 1.4 times the 60 fps rate keeps the same look:
+  // 1080p120 17.4 Mbps.
   const fps = effFps();
-  const bpp = fps > 30 ? 0.1 : 0.13;
+  const bpp = fps > 60 ? 0.07 : fps > 30 ? 0.1 : 0.13;
   return Math.round(Math.min(25e6, Math.max(3e6, w * h * fps * bpp)));
 }
 
@@ -845,8 +855,10 @@ function renderQualityControls() {
   document.querySelectorAll('input[name="q-fps"]').forEach(r => { r.checked = Number(r.value) === quality.fps; });
   const mbps = (presetBitrate() / 1e6).toFixed(0);
   qualityHint.textContent = autoFps.active
-    ? `Em 30 fps por enquanto: o PC está ocupado com o jogo e assim a imagem fica estável. Volta a 60 sozinho.`
-    : `até ~${mbps} Mbps de upload por pessoa`;
+    ? `Em ${effFps()} fps por enquanto: o PC está ocupado com o jogo e assim a imagem fica estável. Volta a ${quality.fps} sozinho.`
+    : quality.fps > 60
+      ? `até ~${mbps} Mbps de upload por pessoa. Sai com o fps do jogo, até 120.`
+      : `até ~${mbps} Mbps de upload por pessoa`;
 }
 
 document.querySelectorAll('input[name="q-res"], input[name="q-fps"]').forEach(input => {
@@ -856,10 +868,10 @@ document.querySelectorAll('input[name="q-res"], input[name="q-fps"]').forEach(in
     try { localStorage.setItem(QUALITY_KEY, JSON.stringify(quality)); } catch {}
     const videoTrack = localStream?.getVideoTracks()[0];
     // A choice made by hand starts over at the preset
-    if (input.name === 'q-fps') Object.assign(autoFps, { active: false, overTicks: 0, backoffMs: 3 * 60000 });
+    if (input.name === 'q-fps') Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000 });
     videoTrack?.pipelineWorker?.postMessage({ quality: workerQuality() });
     const source = videoTrack?.sourceTrack;
-    if (source) await source.applyConstraints({ frameRate: { ideal: effFps(), max: effFps() } }).catch(() => {});
+    if (source) await source.applyConstraints({ frameRate: { ideal: captureFps(source), max: captureFps(source) } }).catch(() => {});
     renderQualityControls();
     applySenderLimits();
   });
@@ -1012,7 +1024,7 @@ async function captureVideo(sourceId) {
     return navigator.mediaDevices.getDisplayMedia({
       // Keeps the mouse out of the stream, so a fullscreen game shows only its own crosshair. Electron 33
       // ignored this and drew the cursor; 44 honours it for both window and screen capture (measured).
-      video: { cursor: 'never', frameRate: { ideal: effFps(), max: effFps() } },
+      video: { cursor: 'never', frameRate: { ideal: captureFps(), max: captureFps() } },
       audio: false
     });
   });
@@ -1043,21 +1055,33 @@ const pipe = {
   inFrames: 0, outFrames: 0, busyMs: 0, srcW: 0, srcH: 0, outW: 0, outH: 0,
   bursts: 0, pacerDropped: 0, maxGapMs: 0, longGaps: 0, maxQueue: 0,
   // Frames that only repeat the last picture while the screen is still (see the worker's keepAlive)
-  repeats: 0
+  repeats: 0,
+  // Frames the worker didn't draw because the encoder's side was behind (see the worker's credits)
+  skipped: 0,
+  // How long each frame took to go into the encoder's track (Chromium converts it on the GPU first)
+  writes: 0, writeMs: 0, writeMsMax: 0, slowWrites: 0
 };
+function notePipeWrite(ms) {
+  pipe.writes++;
+  pipe.writeMs += ms;
+  if (ms > pipe.writeMsMax) pipe.writeMsMax = ms;
+  if (ms > 1000 / effFps()) pipe.slowWrites++;
+}
 
 // With a game holding the GPU this pipeline stalls for tens of ms and then hands over the
 // frames it buffered almost at once. The encoder is still busy with the first, so libwebrtc
 // silently discards the rest: a live session captured 55fps but encoded ~30 with no limitation
 // reported. Measured on synthetic bursts of 4 frames: 29.5fps unpaced, 54-60fps paced.
 // Frames pass straight through when they arrive evenly; only bursts are spread out.
-function createPacer(writer) {
+// onDone runs once for every frame that leaves (written, dropped or cleared): the worker's credit back.
+function createPacer(writer, onDone = () => {}) {
   const queue = [];
   let pumping = false;
   let nextAt = 0;
   let lastWrite = 0;
-  // Roughly one hardware encode; two frames closer than this and the second is discarded
-  const MIN_SPACING_MS = 9;
+  // Roughly one hardware encode; two frames closer than this and the second is discarded. Three quarters of
+  // a frame at 120 fps (a frame every 8.3 ms; NVENC took 6.5 ms for 1080p, measured 2026-12-12)
+  const minSpacing = () => Math.min(9, 750 / effFps());
 
   async function pump() {
     if (pumping) return;
@@ -1071,16 +1095,27 @@ function createPacer(writer) {
         // Absolute schedule: one late timer must not push every later frame back
         if (nextAt < now - gap) nextAt = now;
         // ...but catching up after a late timer must not put two frames back to back either
-        const wait = Math.max(nextAt, lastWrite + MIN_SPACING_MS) - now;
+        const wait = Math.max(nextAt, lastWrite + minSpacing()) - now;
         if (wait > 1) await new Promise(r => setTimeout(r, wait));
         const frame = queue.shift();
         if (!frame) break;
         nextAt += gap;
         lastWrite = performance.now();
-        const out = new VideoFrame(frame, { timestamp: Math.round(lastWrite * 1000) });
-        frame.close();
-        await writer.write(out);
-        pipe.outFrames++;
+        let out = null;
+        try {
+          out = new VideoFrame(frame, { timestamp: Math.round(lastWrite * 1000) });
+          frame.close();
+          // Answered only once Chromium has converted the frame for the encoder on the GPU: with a game
+          // holding the GPU, tens of ms (see the worker's credits)
+          await writer.write(out);
+          notePipeWrite(performance.now() - lastWrite);
+          pipe.outFrames++;
+        } finally {
+          // Closing twice does nothing; a write that failed would otherwise keep the frame
+          frame.close();
+          out?.close();
+          onDone();
+        }
       }
     } finally {
       pumping = false;
@@ -1094,11 +1129,15 @@ function createPacer(writer) {
       while (queue.length > 4) {
         queue.shift().close();
         pipe.pacerDropped++;
+        onDone();
       }
       pump().catch(() => {});
     },
     clear() {
-      while (queue.length) queue.shift().close();
+      while (queue.length) {
+        queue.shift().close();
+        onDone();
+      }
     }
   };
 }
@@ -1119,6 +1158,24 @@ let canvas = null, ctx = null, lastScreen = null, lastScreenAt = 0, lastOutAt = 
 // Direct capture: frames come one by one, and each one closed is reported back, because the helper's
 // texture behind it is only reused then. The one kept for the camera is a copy, so it can't hold a texture.
 let ackFrames = false, nativeCtl = null, copyCanvas = null, copyCtx = null;
+// Frames on their way to the encoder. Chromium takes each one into the stream's track only after converting
+// it on the GPU, and with a game holding the GPU that takes tens of ms: frames drawn meanwhile piled up behind
+// it and were thrown away, after costing the GPU a redraw each (30-40% of them in a live session on
+// 2026-12-11, seen by viewers as stutter). So a frame is drawn only while fewer than two are on their way,
+// and the page hands a credit back as each one leaves. A frame skipped here costs nothing, and the one drawn
+// next is the newest. A credit lost on the way can't stop the picture: after a second without any, they reset.
+const CREDITS = 2;
+let credits = CREDITS, creditAt = 0, skipped = 0;
+function takeCredit() {
+  credits--;
+  creditAt = performance.now();
+}
+function canDraw() {
+  if (credits > 0) return true;
+  if (performance.now() - creditAt < 1000) return false;
+  credits = CREDITS;
+  return true;
+}
 // A still screen sends no frames: Windows Graphics Capture and the direct capture only send changes. Then
 // the picture last drawn goes again, every 100 ms at first and slower the longer the screen stays still.
 // Whoever arrives gets a picture at once: with no frames coming, nothing could answer their request for
@@ -1149,6 +1206,7 @@ function emitCanvas(repeat) {
   const out = new VideoFrame(canvas, { timestamp: outTs });
   lastOutTs = outTs;
   lastOutAt = now;
+  takeCredit();
   self.postMessage({ frame: out, repeat, read: 0, bursts: 0, longGaps: 0, maxGap: 0, drawMs: 0, srcW: lastSrcW, srcH: lastSrcH, outW: canvas.width, outH: canvas.height, camRect }, [out]);
 }
 // The screen under the quick pause's card: the newest frame that came while it was up (or the picture from
@@ -1167,7 +1225,8 @@ function keepUnderCard(src, w, h) {
 function repeatFrame() {
   keepTimer = 0;
   if (!keepAlive || !canvas || !lastOutAt) return;
-  emitCanvas(true);
+  // The encoder's side still has the frames before: the next step tries again
+  if (canDraw()) emitCanvas(true);
   armKeepAlive();
 }
 function closeFrame(frame) {
@@ -1219,7 +1278,7 @@ async function readCam(readable) {
 function camTick() {
   if (!lastScreen || !ctx || !camLayout || (away && card)) return;
   const now = performance.now();
-  if (now - lastOutAt < 20 || now - lastScreenAt < 50) return;
+  if (now - lastOutAt < 20 || now - lastScreenAt < 50 || !canDraw()) return;
   render(lastScreen, lastOutTs + Math.round((now - lastOutAt) * 1000), { read: 0, bursts: 0, longGaps: 0, maxGap: 0 });
 }
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number.isFinite(v) ? v : lo));
@@ -1275,7 +1334,9 @@ function render(src, ts, stats) {
   const out = new VideoFrame(canvas, { timestamp: outTs });
   lastOutTs = outTs;
   lastOutAt = performance.now();
-  self.postMessage({ frame: out, ...stats, drawMs: lastOutAt - t0, srcW: src.displayWidth, srcH: src.displayHeight, outW: w, outH: h, camRect }, [out]);
+  takeCredit();
+  self.postMessage({ frame: out, ...stats, skipped, drawMs: lastOutAt - t0, srcW: src.displayWidth, srcH: src.displayHeight, outW: w, outH: h, camRect }, [out]);
+  skipped = 0;
   lastSrcW = src.displayWidth;
   lastSrcH = src.displayHeight;
   stillSince = lastOutAt;
@@ -1283,6 +1344,12 @@ function render(src, ts, stats) {
 }
 self.onmessage = async (e) => {
   const d = e.data;
+  // A frame left the page's pacer (see credits)
+  if (d.credit) {
+    credits = Math.min(CREDITS, credits + d.credit);
+    creditAt = performance.now();
+    return;
+  }
   // A direct capture frame: queued for the loop below, or dropped while two are already waiting
   if (d.nativeFrame) {
     if (nativeCtl && nativeCtl.desiredSize > 0) nativeCtl.enqueue(d.nativeFrame);
@@ -1326,7 +1393,7 @@ self.onmessage = async (e) => {
   canvas = new OffscreenCanvas(e.data.width || 1920, e.data.height || 1080);
   ctx = canvas.getContext('2d', { alpha: false });
   ctx.imageSmoothingQuality = 'high';
-  let lastTs = -Infinity, lastArrival = 0;
+  let lastTs = -Infinity, lastArrival = 0, tokens = 2, skipDue = -Infinity;
   let read = 0, bursts = 0, longGaps = 0, maxGap = 0;
   try {
     for (;;) {
@@ -1336,14 +1403,30 @@ self.onmessage = async (e) => {
       const t0 = performance.now();
       if (lastArrival) {
         const gap = t0 - lastArrival;
-        if (gap < 8) bursts++;
+        // A quarter of the stream's frame time: the capture runs faster than the stream (see captureFps)
+        if (gap < Math.min(8, 250 / quality.fps)) bursts++;
         if (gap > 100) longGaps++;
         if (gap > maxGap) maxGap = gap;
       }
       lastArrival = t0;
-      // 15% slack so a 60fps source isn't halved by capture jitter
-      if (frame.timestamp - lastTs < (1e6 / quality.fps) * 0.85) { closeFrame(frame); continue; }
-      lastTs = frame.timestamp;
+      // The capture hands over more frames than the stream sends (see captureFps). A frame is kept while the
+      // stream has a frame to spare: one more for every frame time of capture, at most two saved up, and each
+      // frame kept spends one. A game a little faster than the stream keeps 60 of its 64 frames, and one whose
+      // capture misses a frame now and then keeps all the rest (live: 55 of 56 against 50 with a fixed grid).
+      // Keeping whatever came 85% of a frame time after the last one kept every other frame of a source a
+      // little faster than the stream (50 fps from 100, 40 from 80).
+      const ts = frame.timestamp, slot = 1e6 / quality.fps;
+      tokens = ts < lastTs ? 2 : Math.min(2, tokens + (ts - lastTs) / slot);
+      lastTs = ts;
+      if (tokens < 0.95) { closeFrame(frame); continue; }
+      // The encoder's side is behind: this one would only be thrown away later (see credits). Counted once
+      // per frame time, so a capture faster than the stream doesn't count more frames lost.
+      if (!canDraw()) {
+        if (ts >= skipDue) { skipped++; skipDue = ts + slot * 0.8; }
+        closeFrame(frame);
+        continue;
+      }
+      tokens -= 1;
       render(frame, frame.timestamp, { read, bursts, longGaps, maxGap });
       read = 0; bursts = 0; longGaps = 0; maxGap = 0;
       // Kept only while the camera is on, the one frame it may need to be redrawn under (see camTick)
@@ -1374,17 +1457,19 @@ function gpuBackedTrack(source) {
   generator.sourceTrack = source;
 
   const writer = generator.writable.getWriter();
-  const pacer = createPacer(writer);
   const url = URL.createObjectURL(new Blob([PIPELINE_WORKER], { type: 'application/javascript' }));
   const worker = new Worker(url);
   URL.revokeObjectURL(url);
   generator.pipelineWorker = worker;
+  // Each frame that leaves the pacer gives the worker its credit back (see the worker's credits)
+  const pacer = createPacer(writer, () => worker.postMessage({ credit: 1 }));
 
   worker.onmessage = (e) => {
     const m = e.data;
     if ('ack' in m) { source.ack(m.ack); return; }
     if (m.frame) {
       pipe.inFrames += m.read;
+      pipe.skipped += m.skipped || 0;
       if (m.repeat) pipe.repeats++;
       pipe.bursts += m.bursts;
       pipe.longGaps += m.longGaps;
@@ -2268,44 +2353,53 @@ function healStuckEncoders(samples) {
   }
 }
 
-// ======== Load: 30 fps while the PC can't keep up with 60 ========
+// ======== Load: a step lower while the PC can't keep up (120 → 60 → 30) ========
 // With a game holding the GPU (and a recorder like Medal on the same encoder), 60 fps went out as an
 // uneven 35-45 with frames thrown away on the way, which viewers see as stutter. A steady 30 looks smoother
-// and halves this app's work (redraw and encode). It tries 60 again a few minutes later; struggling again
-// right away keeps it at 30 longer each time (3, 6, 12 ... 30 min).
-let loadPipe = { outFrames: 0, pacerDropped: 0, at: 0 };
+// and halves this app's work (redraw and encode). It tries one step up again a few minutes later; struggling
+// again right away keeps it lower longer each time (3, 6, 12 ... 30 min).
+let loadPipe = { outFrames: 0, pacerDropped: 0, skipped: 0, at: 0 };
 function updateAutoFps(samples) {
   const now = performance.now();
   const secs = loadPipe.at ? (now - loadPipe.at) / 1000 : 0;
   const outFps = secs ? (pipe.outFrames - loadPipe.outFrames) / secs : 0;
-  const dropped = secs ? (pipe.pacerDropped - loadPipe.pacerDropped) / secs : 0;
-  loadPipe = { outFrames: pipe.outFrames, pacerDropped: pipe.pacerDropped, at: now };
+  // Thrown away by the pacer, or never drawn because the encoder's side was behind
+  const lost = (pipe.pacerDropped - loadPipe.pacerDropped) + (pipe.skipped - (loadPipe.skipped ?? pipe.skipped));
+  const dropped = secs ? lost / secs : 0;
+  loadPipe = { outFrames: pipe.outFrames, pacerDropped: pipe.pacerDropped, skipped: pipe.skipped, at: now };
   // Links capped at 30 on purpose ("Economizar dados") say nothing about the PC
   const links = samples.filter(s => !s.idle && s.ageMs > 10000 && !lowViewers.has(s.id));
   if (!secs || quality.fps <= 30 || standby.active || privacyAway() || !links.length) { autoFps.overTicks = 0; return; }
-  if (autoFps.active) {
-    if (Date.now() >= autoFps.retryAt) setAutoFps(false);
+  // One step back up at a time: from 30 to 60 on a 120 preset, then the preset
+  if (autoFps.active && Date.now() >= autoFps.retryAt) {
+    setAutoFps(effFps() < 60 && quality.fps > 60 ? 60 : 0);
     return;
   }
-  // Frames the pipeline made that the encoder never sent, the pacer had to throw away, or an encoder
-  // that says the processor is what holds it back
+  if (effFps() <= 30) return;
+  // Frames the pipeline made that the encoder never sent, the pacer or the worker had to throw away (more
+  // than 1 in 20), or an encoder that says the processor is what holds it back
   const sent = Math.max(...links.map(s => s.fps || 0));
-  const struggling = outFps >= 40 && (dropped > 3 || sent < outFps * 0.75 || links.some(s => s.limit === 'cpu'));
+  const struggling = outFps >= 40 && (dropped > Math.max(3, outFps * 0.05) || sent < outFps * 0.75 || links.some(s => s.limit === 'cpu'));
   autoFps.overTicks = struggling ? autoFps.overTicks + 1 : 0;
-  if (autoFps.overTicks >= 5) setAutoFps(true);
+  if (autoFps.overTicks >= 5) setAutoFps(effFps() > 60 ? 60 : 30);
 }
-function setAutoFps(on) {
-  autoFps.active = on;
+// cap: the fps to hold (60 or 30), or 0 for the preset's
+function setAutoFps(cap) {
+  const before = effFps();
+  autoFps.active = cap > 0 && cap < quality.fps;
+  autoFps.cap = autoFps.active ? cap : 0;
   autoFps.overTicks = 0;
-  if (on) {
+  if (effFps() < before) {
     autoFps.backoffMs = Date.now() - autoFps.lastOffAt < 90000 ? Math.min(30 * 60000, autoFps.backoffMs * 2) : 3 * 60000;
     autoFps.retryAt = Date.now() + autoFps.backoffMs;
   } else {
     autoFps.lastOffAt = Date.now();
+    // Still a step below the preset (30 → 60 on the way back to 120): the next step after the same wait
+    if (autoFps.active) autoFps.retryAt = Date.now() + autoFps.backoffMs;
   }
   const track = localStream?.getVideoTracks()[0];
   track?.pipelineWorker?.postMessage({ quality: workerQuality() });
-  track?.sourceTrack?.applyConstraints({ frameRate: { ideal: effFps(), max: effFps() } }).catch(() => {});
+  track?.sourceTrack?.applyConstraints({ frameRate: { ideal: captureFps(track.sourceTrack), max: captureFps(track.sourceTrack) } }).catch(() => {});
   applySenderLimits();
   renderQualityControls();
 }
@@ -2381,10 +2475,17 @@ function pipelineRates() {
     maxGapMs: Math.round(pipe.maxGapMs),
     pacerDropped: pipe.pacerDropped - lastPipe.pacerDropped,
     maxQueue: pipe.maxQueue,
-    repeats: pipe.repeats - lastPipe.repeats
+    repeats: pipe.repeats - lastPipe.repeats,
+    // Frames not drawn because the encoder's side was behind, and how long Chromium took to take each
+    // frame (its GPU conversion): over one frame's time means the GPU sets the pace
+    skipped: pipe.skipped - lastPipe.skipped,
+    writeMs: pipe.writes > lastPipe.writes ? +((pipe.writeMs - lastPipe.writeMs) / (pipe.writes - lastPipe.writes)).toFixed(1) : null,
+    writeMsMax: Math.round(pipe.writeMsMax),
+    slowWrites: pipe.slowWrites - lastPipe.slowWrites
   };
   pipe.maxGapMs = 0;
   pipe.maxQueue = 0;
+  pipe.writeMsMax = 0;
   lastPipe = { ...pipe, at: now };
   return rates;
 }
@@ -2463,13 +2564,14 @@ async function reportQuality(samples, pipeline) {
     roomViewers: roomViewerCount,
     preset: `${quality.res}p${quality.fps}`,
     autoFps: autoFps.active,
+    targetFps: effFps(),
     share: share.mode,
     budgetKbps: share.budget === Infinity ? null : Math.round(share.budget / 1000)
   };
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.7', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.8', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -3919,8 +4021,8 @@ if (cam.enabled) loadCamDevices();
 
 // ======== Live extras on and off ========
 function startLiveExtras() {
-  Object.assign(autoFps, { active: false, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
-  loadPipe = { outFrames: pipe.outFrames, pacerDropped: pipe.pacerDropped, at: 0 };
+  Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
+  loadPipe = { outFrames: pipe.outFrames, pacerDropped: pipe.pacerDropped, skipped: pipe.skipped, at: 0 };
   reactionCounts.clear();
   renderReactions();
   lowViewers.clear();

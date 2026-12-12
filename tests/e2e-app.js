@@ -227,6 +227,93 @@ app.whenReady().then(async () => {
     await evalApp(`window.fsTestStill = false; true`);
     await wait(1500);
 
+    // With a game holding the GPU, Chromium takes each frame into the encoder's track only after converting
+    // it on the GPU (tens of ms). Up to 1.8.7 the frames drawn meanwhile piled up and were thrown away (30-40%
+    // live, seen as stutter). Now the worker doesn't draw them, and the picture keeps going at the pace the
+    // encoder's side allows. A 70 ms write stands in for the busy GPU.
+    const slowEnc = await evalApp(`(async () => {
+      const W = WritableStreamDefaultWriter.prototype, real = W.write;
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      W.write = function (chunk) {
+        if (!(chunk instanceof VideoFrame)) return real.call(this, chunk);
+        return sleep(70).then(() => real.call(this, chunk));
+      };
+      try {
+        await sleep(800);
+        const a = { drop: pipe.pacerDropped, skip: pipe.skipped || 0, out: pipe.outFrames };
+        pipe.maxQueue = 0;
+        await sleep(2500);
+        const b = { drop: pipe.pacerDropped, skip: pipe.skipped || 0, out: pipe.outFrames, maxQ: pipe.maxQueue };
+        W.write = real;
+        await sleep(1500);
+        const c = pipe.skipped || 0;
+        await sleep(1500);
+        return { dropped: b.drop - a.drop, skipped: b.skip - a.skip, out: b.out - a.out, maxQ: b.maxQ, after: (pipe.skipped || 0) - c };
+      } finally {
+        W.write = real;
+      }
+    })()`);
+    check('encoder lento (GPU ocupada): o app não desenha frames para jogar fora e a imagem segue', slowEnc.dropped === 0 && slowEnc.skipped >= 10 && slowEnc.out >= 20 && slowEnc.maxQ <= 2 && slowEnc.after <= 2, JSON.stringify(slowEnc));
+
+    // A capture faster than the stream (a game at 100 fps, a 60 fps stream): one frame kept per frame time,
+    // 60 of every 100. Up to 1.8.7 the worker kept whatever came 85% of a frame time after the last one,
+    // every other frame here (50 fps), and Chromium did the same to a game at 64 fps (32 fps live). The frames
+    // carry made-up timestamps, so this PC's timers don't matter. A source at 60 fps with jitter keeps them all.
+    const grid = await evalApp(`(async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const run = async (stepMs, jitterMs) => {
+        const gen = new MediaStreamTrackGenerator({ kind: 'video' });
+        const w = gen.writable.getWriter();
+        const track = gpuBackedTrack(gen);
+        let read = 0, kept = 0;
+        track.pipelineWorker.addEventListener('message', e => { if (e.data.frame && !e.data.repeat) { kept++; read += e.data.read || 0; } });
+        track.pipelineWorker.postMessage({ quality: { ...quality, fps: 60 } });
+        const c = new OffscreenCanvas(320, 180), g = c.getContext('2d');
+        for (let i = 0; i < 150; i++) {
+          g.fillStyle = i % 2 ? '#203040' : '#402030'; g.fillRect(0, 0, 320, 180);
+          const f = new VideoFrame(c, { timestamp: Math.round((1000 + i * stepMs + (Math.random() * 2 - 1) * jitterMs) * 1000) });
+          await w.write(f);
+          f.close();
+          await sleep(40);
+        }
+        await sleep(300);
+        gen.stop(); track.stop();
+        await sleep(300);
+        return { read, kept, ratio: read ? +(kept / read).toFixed(2) : 0 };
+      };
+      return { fast: await run(10, 0.5), even: await run(1000 / 60, 2) };
+    })()`);
+    check('captura mais rápida que a transmissão: um quadro por tempo de quadro, sem pular metade (60 de cada 100)', grid.fast.ratio >= 0.57 && grid.fast.ratio <= 0.63 && grid.even.ratio >= 0.95, JSON.stringify(grid));
+
+    // 120 fps: the pacer lets a frame through every 8.3 ms. Up to 1.8.7 it kept frames at least 9 ms apart,
+    // so 120 a second piled up in its queue and some were thrown away.
+    const pace120 = await evalApp(`(async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const prev = quality.fps;
+      quality.fps = 120;
+      let written = 0;
+      const pacer = createPacer({ write: async () => { written++; } });
+      const dropBefore = pipe.pacerDropped;
+      const c = new OffscreenCanvas(64, 36);
+      c.getContext('2d').fillRect(0, 0, 64, 36);
+      const start = performance.now();
+      let pushed = 0;
+      try {
+        while (performance.now() - start < 2000) {
+          const wait = start + pushed * 1000 / 120 - performance.now();
+          if (wait > 1) await sleep(wait);
+          pacer.push(new VideoFrame(c, { timestamp: pushed * 8333 }));
+          pushed++;
+        }
+        await sleep(300);
+      } finally {
+        pacer.clear();
+        quality.fps = prev;
+      }
+      return { pushed, written, dropped: pipe.pacerDropped - dropBefore };
+    })()`);
+    check('120 fps: o ritmo de envio deixa passar 120 quadros por segundo', pace120.pushed >= 200 && pace120.dropped === 0 && pace120.written >= pace120.pushed - 2, JSON.stringify(pace120));
+
     // Names, removing, locking, reactions, data saver, health
     await js(v1, `setViewerName('Ana'); true`);
     check('o app lista quem assiste pelo nome', await untilApp(`[...document.querySelectorAll('#viewer-list .viewer-name')].some(el => el.textContent === 'Ana')`, 5000));
@@ -428,14 +515,35 @@ app.whenReady().then(async () => {
       const back = !autoFps.active && effFps() === 60;
       for (let i = 0; i < 5; i++) tick();
       const longer = autoFps.active && autoFps.backoffMs === 6 * 60000;
-      Object.assign(autoFps, { active: false, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
+      // 120 fps: the capture is asked for 240, 1080p goes at ~17.4 Mbps, and a busy PC steps down one step at
+      // a time (60, then 30) and back up the same way
+      quality.fps = 120;
+      Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
+      const ask = [captureFps(), captureFps({ native: true })].join(' ');
+      const size = [pipe.srcW, pipe.srcH];
+      pipe.srcW = 1920; pipe.srcH = 1080;
+      const mbps120 = +(presetBitrate() / 1e6).toFixed(1);
+      pipe.srcW = size[0]; pipe.srcH = size[1];
+      const hint = () => document.getElementById('quality-hint').textContent;
+      for (let i = 0; i < 5; i++) tick();
+      const to60 = autoFps.active && effFps() === 60 && /Em 60 fps/.test(hint()) && /Volta a 120/.test(hint());
+      for (let i = 0; i < 5; i++) tick();
+      const to30 = autoFps.active && effFps() === 30;
+      autoFps.retryAt = Date.now() - 1;
+      tick();
+      const up60 = autoFps.active && effFps() === 60 && autoFps.retryAt > Date.now();
+      autoFps.retryAt = Date.now() - 1;
+      tick();
+      const up120 = !autoFps.active && effFps() === 120 && /até 120/.test(hint());
+      Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
       quality.res = prevRes; quality.fps = prevFps;
       applySenderLimits();
       renderQualityControls();
-      return { box, notYet, on, back, longer };
+      return { box, notYet, on, back, longer, ask, mbps120, to60, to30, up60, up120 };
     })()`);
     check('qualidade cabe numa caixa 16:9 (ultrawide sai 1920x810)', perf.box === '1920x810 1920x1080 1728x1080 1280x720', perf.box);
     check('PC ocupado: cai para 30 fps depois de 10 s, volta a tentar 60 e, se apertar de novo, fica mais tempo em 30', perf.notYet && perf.on && perf.back && perf.longer, JSON.stringify(perf));
+    check('120 fps: captura pedida a 240, ~17 Mbps em 1080p, e o PC ocupado desce um degrau por vez (60, 30) e sobe do mesmo jeito', perf.ask === '240 120' && perf.mbps120 === 17.4 && perf.to60 && perf.to30 && perf.up60 && perf.up120, JSON.stringify(perf));
 
     await evalApp(`pauseStreaming(); true`);
     check('parar: câmera e atalho desligados, cartões de volta à configuração', await untilApp(`!isStreaming && !cam.track && document.getElementById('cam-section').parentElement === panelSetup && document.getElementById('privacy-section').parentElement === panelSetup`, 5000));

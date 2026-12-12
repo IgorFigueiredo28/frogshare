@@ -55,7 +55,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: context || null,
         room_id: roomId,
-        app_version: '1.8.7',
+        app_version: '1.8.8',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -1400,7 +1400,8 @@ function diagnose(s) {
   if (loss > 2) reason = 'network-loss';
   else if (rtt > 450) reason = 'network-delay';
   else if (decoded && (dropped / (decoded + dropped) > 0.08 || decodeMs > 30)) reason = 'device';
-  else if (fresh && h.fps != null && h.target && h.fps < h.target * 0.7) reason = 'host-capture';
+  // "Few frames" counts up to 60: from the 120 fps choice the stream carries the game's own fps, and a game at 55 is fine
+  else if (fresh && h.fps != null && h.target && h.fps < Math.min(h.target, 60) * 0.7) reason = 'host-capture';
   else if (fresh && h.limit === 'bandwidth') reason = 'host-upload';
   else if (fresh && h.limit === 'cpu') reason = 'host-cpu';
   else reason = 'host-slow';
@@ -1442,7 +1443,7 @@ function reportViewerStats(context) {
     fetch('/api/errors', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: 'viewer-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.7', user_agent: navigator.userAgent })
+      body: JSON.stringify({ source: 'viewer-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.8', user_agent: navigator.userAgent })
     }).catch(() => {});
   } catch {}
 }

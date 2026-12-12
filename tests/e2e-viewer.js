@@ -192,6 +192,16 @@ app.whenReady().then(async () => {
       return { reason: diag.reason, text: diag.text };
     })()`);
     check('travando com perda: explica que é a internet de quem assiste', d2.reason === 'network-loss' && /Sua internet/.test(d2.text), JSON.stringify(d2));
+    // A 120 fps stream with the game at 54 isn't "few frames": the 120 choice carries whatever the game makes
+    const d3 = await js(v1, `(() => {
+      hostHealth.set(selectedId, { fps: 54, target: 120, limit: 'none', away: false, at: Date.now() });
+      for (let i = 0; i < 6; i++) diagnose({ freezes: 1, freezeMs: 300, packets: 200, lost: 0, rttMs: 40, decoded: 30, dropped: 0, decodeMs: 3, fps: 54 });
+      const at54 = diag.reason;
+      hostHealth.set(selectedId, { fps: 30, target: 120, limit: 'none', away: false, at: Date.now() });
+      for (let i = 0; i < 6; i++) diagnose({ freezes: 1, freezeMs: 300, packets: 200, lost: 0, rttMs: 40, decoded: 30, dropped: 0, decodeMs: 3, fps: 30 });
+      return { at54, at30: diag.reason };
+    })()`);
+    check('em 120 fps com o jogo a 54, não culpa o PC de quem transmite; a 30 culpa', d3.at54 !== 'host-capture' && d3.at30 === 'host-capture', JSON.stringify(d3));
 
     // The media server carries H264 only: a browser that can't decode what it would get goes direct at once
     // (nothing reaches the real streamer here: the page's own calls are caught)
