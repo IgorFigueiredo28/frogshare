@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.9',
+        app_version: '1.8.10',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -331,14 +331,14 @@ async function loadSources({ silent = false } = {}) {
   sourceGrid.innerHTML = '';
 
   if (screens.length > 0) {
-    sourceGrid.appendChild(sourceSectionLabel('Telas inteiras', 'melhor para jogos em tela cheia'));
+    sourceGrid.appendChild(sourceSectionLabel('Telas inteiras', SCREENS_HINT));
 
     screens.forEach(source => {
       const item = createSourceItem(source);
       sourceGrid.appendChild(item);
     });
 
-    sourceGrid.appendChild(sourceSectionLabel('Janelas'));
+    sourceGrid.appendChild(sourceSectionLabel('Janelas', WINDOWS_HINT));
   }
 
   windows.forEach(source => {
@@ -346,11 +346,73 @@ async function loadSources({ silent = false } = {}) {
     sourceGrid.appendChild(item);
   });
   sourceGrid.scrollTop = scroll;
+  pickGameWindow(windows);
+}
+
+// A game goes out best from its own window. Streaming Path of Exile 2 (Ryzen 5 5600X, RTX 3060 Ti, 2026-12-15),
+// the game's own counter fell 16-18% while the whole screen went out and 1.5-9% while only its window did, against
+// the minutes just before and after without streaming. FrogShare's own work was the same either way, but with the
+// whole screen the game's GPU sat less busy (79% against 87% with the window): the game waited, most likely on
+// Windows putting the whole screen together for the capture.
+const SCREENS_HINT = 'mostra tudo o que aparece nela';
+const WINDOWS_HINT = 'melhor para jogos: pesa menos no jogo';
+
+// ======== The game, already picked ========
+// With a known game open (GAME_NAMES), its window comes picked on the setup screen, so going live with it is one
+// click; its sound follows as with a click (followWindowAudio). Only while nothing is picked: a click wins, before
+// or after. Each window's program is asked once (one helper run each), one at a time, stopping at the first game.
+const gamePick = { owners: new Map(), running: false, next: null };
+
+async function pickGameWindow(windows) {
+  // A newer list while one is being looked at: it's looked at right after (a game that just opened is in it)
+  gamePick.next = windows;
+  if (gamePick.running) return;
+  gamePick.running = true;
+  try {
+    while (gamePick.next) {
+      const list = gamePick.next;
+      gamePick.next = null;
+      // Windows that are gone are forgotten
+      const ids = new Set(list.map(w => w.id));
+      for (const id of gamePick.owners.keys()) if (!ids.has(id)) gamePick.owners.delete(id);
+      for (const source of list) {
+        if (selectedSourceId || isStreaming || gamePick.next) break;
+        if (!gamePick.owners.has(source.id)) {
+          const owner = await window.electronAPI.getWindowOwner(source.id).catch(() => null);
+          gamePick.owners.set(source.id, owner?.name || '');
+        }
+        const game = gameNameFor(gamePick.owners.get(source.id));
+        // A click while the program was looked up wins
+        if (!game || selectedSourceId || isStreaming) continue;
+        // One notice for both: the sound's own would replace this one a moment later
+        const withSound = await pickSource(source, { announce: false }).catch(() => false);
+        // Clicked away meanwhile (the check above stops), or the window closed: a newer list is looked at
+        if (selectedSourceId !== source.id) break;
+        // Path of Exile and Path of Exile 2 share a program name on Steam: a short title tells them apart
+        const shown = source.name?.startsWith(game) && source.name.length <= game.length + 3 ? source.name : game;
+        showToast(withSound ? `${shown} está aberto: a janela e o som do jogo já estão escolhidos.`
+          : `${shown} está aberto: a janela do jogo já está escolhida.`);
+        return;
+      }
+    }
+  } finally {
+    gamePick.running = false;
+  }
+}
+
+// What is picked on the setup screen, by a click or by pickGameWindow. Resolves true when the window's sound
+// came along (followWindowAudio).
+function pickSource(source, { announce = true } = {}) {
+  sourceGrid.querySelectorAll('.source-item').forEach(el => el.classList.toggle('selected', el.dataset.sourceId === source.id));
+  selectedSourceId = source.id;
+  updateStartButton();
+  return followWindowAudio(source, { announce });
 }
 
 function createSourceItem(source, onClick) {
   const item = document.createElement('div');
   item.className = 'source-item' + (source.id === selectedSourceId ? ' selected' : '');
+  item.dataset.sourceId = source.id;
 
   let thumb;
   if (source.minimized) {
@@ -379,17 +441,7 @@ function createSourceItem(source, onClick) {
   label.appendChild(name);
 
   item.append(thumb, label);
-  if (onClick) {
-    item.addEventListener('click', onClick);
-  } else {
-    item.addEventListener('click', () => {
-      document.querySelectorAll('#source-grid .source-item.selected').forEach(el => el.classList.remove('selected'));
-      item.classList.add('selected');
-      selectedSourceId = source.id;
-      updateStartButton();
-      followWindowAudio(source);
-    });
-  }
+  item.addEventListener('click', onClick || (() => pickSource(source)));
   return item;
 }
 
@@ -435,15 +487,18 @@ function applyAudioFollow(sessions, { announce = true } = {}) {
   return true;
 }
 
-async function followWindowAudio(source) {
+// Resolves true when the window's program's sound was picked along with it
+async function followWindowAudio(source, { announce = true } = {}) {
   audioFollow.owner = null;
   audioFollow.sourceId = source.id;
-  if (source.isScreen) return;
+  if (source.isScreen) return false;
   const owner = await window.electronAPI.getWindowOwner(source.id);
   // Another window may have been picked while this was being looked up
-  if (!owner || audioFollow.sourceId !== source.id) return;
+  if (!owner || audioFollow.sourceId !== source.id) return false;
   audioFollow.owner = owner;
-  if (applyAudioFollow(audioFollow.lastSessions)) loadAudioSessions({ silent: true, result: { sessions: audioFollow.lastSessions } });
+  if (!applyAudioFollow(audioFollow.lastSessions, { announce })) return false;
+  loadAudioSessions({ silent: true, result: { sessions: audioFollow.lastSessions } });
+  return true;
 }
 
 async function loadAudioSessions({ silent = false, result = null } = {}) {
@@ -2640,7 +2695,7 @@ async function reportQuality(samples, pipeline) {
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.9', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.10', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -2686,7 +2741,6 @@ function renderSwitchSources(sources) {
 
   const addItem = (source) => {
     const item = createSourceItem(source, () => pickSwitchSource(source));
-    item.dataset.sourceId = source.id;
     item.classList.toggle('selected', source.id === switchPick.sourceId);
     if (source.id === selectedSourceId) {
       item.querySelector('.source-label').append(Object.assign(document.createElement('span'), { className: 'now-tag', textContent: 'agora' }));
@@ -2695,9 +2749,9 @@ function renderSwitchSources(sources) {
   };
 
   if (screens.length > 0) {
-    switchSourceGrid.appendChild(sourceSectionLabel('Telas inteiras', 'melhor para jogos em tela cheia'));
+    switchSourceGrid.appendChild(sourceSectionLabel('Telas inteiras', SCREENS_HINT));
     screens.forEach(addItem);
-    switchSourceGrid.appendChild(sourceSectionLabel('Janelas'));
+    switchSourceGrid.appendChild(sourceSectionLabel('Janelas', WINDOWS_HINT));
   }
   windows.forEach(addItem);
   updateSwitchApply();

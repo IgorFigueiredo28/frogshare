@@ -94,6 +94,31 @@ app.whenReady().then(async () => {
 
     // Pick the test window, no sound, 720p30 (light)
     check('a janela de teste aparece na lista', await untilApp(`(async () => { await loadSources({ silent: true }); return [...document.querySelectorAll('#source-grid .source-item')].some(el => el.textContent.includes('FS-TEST-SOURCE')); })()`, 15000));
+
+    // A known game's window comes picked by itself, with one notice. Only the test window counts as a game here
+    // (its program is this test's electron.exe), so a real game open on this PC is never what the test picks
+    const autoPick = await evalApp(`(async () => {
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      for (let i = 0; i < 150 && gamePick.running; i++) await sleep(100);
+      const saved = { ...GAME_NAMES }, show = showToast, toasts = [];
+      Object.keys(GAME_NAMES).forEach(k => delete GAME_NAMES[k]);
+      GAME_NAMES.electron = 'Jogo de Teste';
+      showToast = (m) => toasts.push(m);
+      try {
+        selectedSourceId = null;
+        gamePick.owners.clear();
+        await loadSources({ silent: true });
+        for (let i = 0; i < 150 && (gamePick.running || !selectedSourceId); i++) await sleep(100);
+        await sleep(300);
+        return { picked: knownSources.get(selectedSourceId)?.name || null, marked: document.querySelector('#source-grid .source-item.selected')?.textContent || null, toasts };
+      } finally {
+        Object.keys(GAME_NAMES).forEach(k => delete GAME_NAMES[k]);
+        Object.assign(GAME_NAMES, saved);
+        showToast = show;
+      }
+    })()`);
+    check('com um jogo aberto, a janela dele já vem escolhida, com um aviso só', autoPick.picked === 'FS-TEST-SOURCE' && !!autoPick.marked?.includes('FS-TEST-SOURCE')
+      && autoPick.toasts.length === 1 && autoPick.toasts[0].startsWith('Jogo de Teste está aberto'), JSON.stringify(autoPick));
     await evalApp(`(() => {
       [...document.querySelectorAll('#source-grid .source-item')].find(el => el.textContent.includes('FS-TEST-SOURCE')).click();
       const pick = (sel) => { const el = document.querySelector(sel); el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true })); };
