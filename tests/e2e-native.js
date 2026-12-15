@@ -116,7 +116,11 @@ app.whenReady().then(async () => {
     const h264 = await evalApp(`navigator.mediaCapabilities.encodingInfo({ type: 'webrtc', video: { contentType: 'video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f', width: 1920, height: 1080, bitrate: 12e6, framerate: 60 } }).then(i => ({ supported: i.supported, powerEfficient: i.powerEfficient }), e => ({ error: e.message }))`);
     check('o app sabe de antemão que este PC codifica H264 na placa de vídeo', await evalApp(`encoderHeal.gpuSeen === true`), JSON.stringify(h264));
 
-    // A whole screen (the id only: in test-card mode the helper never looks at a screen), no sound, 720p60
+    // A whole screen (the id only: in test-card mode the helper never looks at a screen), no sound, 720p60.
+    // Only after the app's first window list: the test screen is never in it, so a list that arrived after
+    // the pick dropped it, and the 1 fps capture and the restart then had no screen (1.5-2.3 s with many
+    // windows open, against a pick at ~2 s)
+    await untilApp(`!!liveLists.sourceSig`, 10000);
     await evalApp(`(() => {
       knownSources.set('${TEST_SCREEN}', { id: '${TEST_SCREEN}', name: 'Tela de teste', isScreen: true, displayId: '0' });
       selectedSourceId = '${TEST_SCREEN}';

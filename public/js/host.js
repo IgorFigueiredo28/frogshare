@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.8',
+        app_version: '1.8.9',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -833,19 +833,72 @@ const workerQuality = () => ({ ...quality, fps: effFps() });
 // (measured 2026-12-12), so 120 fps asks for 240. The direct capture sends at the stream's fps by itself.
 const captureFps = (source) => (source?.native ? effFps() : Math.min(240, Math.max(90, effFps() * 2)));
 
-// Bits per pixel for fast-moving game content on H264; at 30fps each frame needs more bits
-function presetBitrate() {
+// The GPU's maker, for what its encoder takes well (see bitsPerPixel): first the GPU Chromium draws with, then
+// the encoder a link names once one does (a laptop can encode on its other GPU)
+const gpuBrand = { name: null };
+const brandOf = (s) => (/\bamd|radeon/i.test(s || '') ? 'amd' : /nvidia|geforce|quadro/i.test(s || '') ? 'nvidia' : /intel/i.test(s || '') ? 'intel' : null);
+window.electronAPI?.getAppHealth?.().then((h) => { gpuBrand.name = gpuBrand.name || brandOf(h?.gpu?.model); }).catch(() => {});
+
+// Bits per pixel per frame for fast-moving game content on H264, by the frame rate the bitrate is for. At
+// 0.075 (9.3 Mbps for 1080p60) the encoder sat at the cap in nearly every session, so fast motion in games
+// turned to blocks; 0.1 gives 1080p60 12.4 Mbps. At 30 fps each frame moves twice as far and needs more (0.13,
+// 1080p30 8.1 Mbps); at 120 half as far, so about 1.4 times the 60 fps rate keeps the same look (0.07, 1080p120
+// 17.4 Mbps). In between it goes in a straight line.
+// An AMD encoder leaves frames out once each gets more than about 0.075, with no limit reported. Over a week of
+// streams (to 2026-12-15) it sent fewer than 80% of the frames it was given in 7% of the minutes below 0.075,
+// 26% at 0.1-0.13, 42% at 0.13-0.17 and 62% above; NVIDIA 7-10% up to 0.17 and 32% above.
+const AMD_BPP = 0.075;
+function bitsPerPixel(fps) {
+  const bpp = fps <= 30 ? 0.13 : fps <= 60 ? 0.13 - 0.03 * (fps - 30) / 30 : Math.max(0.07, 0.1 - 0.03 * (fps - 60) / 60);
+  return gpuBrand.name === 'amd' ? Math.min(AMD_BPP, bpp) : bpp;
+}
+// The bitrate for `fps` frames a second at the chosen size; with no fps given, the most the choice sends
+function presetBitrate(fps = effFps()) {
   const { w, h } = targetSize(
     pipe.srcW || Math.round(screen.width * devicePixelRatio),
     pipe.srcH || Math.round(screen.height * devicePixelRatio)
   );
-  // Bits per pixel per frame. At 0.075 (9.3 Mbps for 1080p60) the encoder sat at the cap in nearly
-  // every session, so fast motion in games turned to blocks; 0.1 gives 1080p60 12.4 Mbps. At 120 fps each
-  // frame moves half as far from the last one, so about 1.4 times the 60 fps rate keeps the same look:
-  // 1080p120 17.4 Mbps.
-  const fps = effFps();
-  const bpp = fps > 60 ? 0.07 : fps > 30 ? 0.1 : 0.13;
-  return Math.round(Math.min(25e6, Math.max(3e6, w * h * fps * bpp)));
+  return Math.round(Math.min(25e6, Math.max(3e6, w * h * fps * bitsPerPixel(fps))));
+}
+
+// ======== Bitrate for the frames really sent ========
+// A game slower than the choice (35 fps on 60) got 60's bitrate spread over 35 frames, each one twice the bits
+// planned, and the more bits each frame gets, the more frames the encoder leaves out (see bitsPerPixel). So the
+// links are capped for the frames the stream really sends: up at once when more come, down a step at a time,
+// and small changes leave the cap alone.
+// Measured over a week of streams (to 2026-12-15) in the same situation, a game slower than its choice or a
+// stream stuck at 30: AMD sent fewer than 80% of its frames in 6-8% of the minutes below 0.1 bits per pixel
+// per frame and in 57-64% above 0.15; NVIDIA 8% and 28% while the game kept up.
+const liveFps = { value: 0, outFrames: 0, at: 0 };
+function noteLiveFps(steady) {
+  const now = performance.now();
+  const secs = (now - liveFps.at) / 1000;
+  const sent = (pipe.outFrames - liveFps.outFrames) / secs;
+  liveFps.outFrames = pipe.outFrames;
+  liveFps.at = now;
+  // The first look, a page that stalled, or frames that don't follow the stream's pace: a still or slowly
+  // changing screen sends few, and so do the "já volto" cards. Capping those would only make the first
+  // seconds of motion blocky.
+  if (!steady || !(secs > 0.5 && secs < 10)) return;
+  const want = Math.min(effFps(), Math.max(20, sent * 1.1));
+  if (!liveFps.value || want > liveFps.value * 1.05) liveFps.value = want;
+  else if (want < liveFps.value * 0.85) liveFps.value = Math.max(want, liveFps.value * 0.85);
+}
+const bitsFps = () => (liveFps.value ? Math.min(effFps(), liveFps.value) : effFps());
+const liveBitrate = () => presetBitrate(bitsFps());
+
+// Everything that follows the fps in use: the worker's choice of frames, what the capture is asked for, each
+// link's frame rate and bitrate, and the Qualidade panel
+function applyFps() {
+  // The bitrate starts from the new choice and follows what's measured from here
+  Object.assign(liveFps, { value: 0, outFrames: pipe.outFrames, at: performance.now() });
+  const track = localStream?.getVideoTracks()[0];
+  track?.pipelineWorker?.postMessage({ quality: workerQuality() });
+  const source = track?.sourceTrack;
+  const asked = source?.applyConstraints({ frameRate: { ideal: captureFps(source), max: captureFps(source) } }).catch(() => {});
+  applySenderLimits();
+  renderQualityControls();
+  return asked;
 }
 
 const qualityHint = document.getElementById('quality-hint');
@@ -866,14 +919,9 @@ document.querySelectorAll('input[name="q-res"], input[name="q-fps"]').forEach(in
     if (input.name === 'q-res') quality.res = input.value;
     else quality.fps = Number(input.value);
     try { localStorage.setItem(QUALITY_KEY, JSON.stringify(quality)); } catch {}
-    const videoTrack = localStream?.getVideoTracks()[0];
     // A choice made by hand starts over at the preset
     if (input.name === 'q-fps') Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000 });
-    videoTrack?.pipelineWorker?.postMessage({ quality: workerQuality() });
-    const source = videoTrack?.sourceTrack;
-    if (source) await source.applyConstraints({ frameRate: { ideal: captureFps(source), max: captureFps(source) } }).catch(() => {});
-    renderQualityControls();
-    applySenderLimits();
+    await applyFps();
   });
 });
 
@@ -2093,7 +2141,7 @@ async function startSfu() {
       transceiver: pc.addTransceiver(track, { direction: 'sendonly' }),
       trackName: track.kind
     }));
-    await configureVideoSender(pc, presetBitrate(), 'sfu');
+    await configureVideoSender(pc, liveBitrate(), 'sfu');
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription({ type: 'offer', sdp: preferH264(offer.sdp) });
@@ -2240,7 +2288,7 @@ function lowScale(viewerId) {
 const viewerFps = (viewerId) => (lowViewers.has(viewerId) ? Math.min(30, effFps()) : effFps());
 
 function viewerBitrateCap(viewerId) {
-  const preset = presetBitrate();
+  const preset = liveBitrate();
   if (viewerId && lowViewers.has(viewerId)) return Math.min(LOW_VIEWER_BPS, preset);
   if (share.mode === 'off' || (viewerId && isExcluded(viewerId))) return preset;
   const sharing = [...peerConnections.keys()].filter(id => !isExcluded(id) && viewerWatch.get(id) !== false && !lowViewers.has(id)).length || 1;
@@ -2251,9 +2299,9 @@ function applySenderLimits() {
   const entries = [...peerConnections];
   if (sfu.pc) entries.push([null, sfu.pc]);
   for (const [viewerId, pc] of entries) {
-    // The SFU link carries the one copy everybody watches, so it always gets the full preset
+    // The SFU link carries the one copy everybody watches, so it always gets the whole bitrate
     const isSfu = pc === sfu.pc;
-    const cap = isSfu ? presetBitrate() : viewerBitrateCap(viewerId);
+    const cap = isSfu ? liveBitrate() : viewerBitrateCap(viewerId);
     const fps = isSfu ? effFps() : viewerFps(viewerId);
     const scale = isSfu ? 1 : lowScale(viewerId);
     const sender = pc.getSenders().find(s => s.track?.kind === 'video');
@@ -2397,11 +2445,7 @@ function setAutoFps(cap) {
     // Still a step below the preset (30 → 60 on the way back to 120): the next step after the same wait
     if (autoFps.active) autoFps.retryAt = Date.now() + autoFps.backoffMs;
   }
-  const track = localStream?.getVideoTracks()[0];
-  track?.pipelineWorker?.postMessage({ quality: workerQuality() });
-  track?.sourceTrack?.applyConstraints({ frameRate: { ideal: captureFps(track.sourceTrack), max: captureFps(track.sourceTrack) } }).catch(() => {});
-  applySenderLimits();
-  renderQualityControls();
+  applyFps();
 }
 
 // ======== Stats ========
@@ -2442,6 +2486,9 @@ async function collectSenderStats() {
             gpu: !!r.powerEfficientEncoder,
             fps: r.framesPerSecond || 0,
             framesEncoded: r.framesEncoded || 0,
+            // For the minute's report: what the encoder really put out, and how hard it compressed
+            bytesSent: r.bytesSent || 0,
+            qpSum: r.qpSum ?? null,
             res: `${r.frameWidth || 0}x${r.frameHeight || 0}`,
             targetBitrate: r.targetBitrate || 0,
             limit: r.qualityLimitationReason,
@@ -2515,7 +2562,12 @@ function startStatsUpdate() {
       streamStatsEl.textContent =
         `${s.res} @ ${s.fps}fps${autoFps.active ? ' ~auto' : ''} | ${s.gpu ? 'GPU' : 'CPU'} | ${kbps} Mbps | ${mode} | ${roomViewerCount} viewer(s)`;
     }
-    updateUploadBudget(samples.filter(x => !x.sfu && !x.idle), captureSteadySinceLastTick() && !standby.active);
+    // The encoder a link names says whose it is ("... (AMDh264Encoder)"); the caps below follow it
+    const named = samples.map(x => brandOf(String(x.enc || '').match(/\(([^)]*)\)/)?.[1])).find(Boolean);
+    if (named) gpuBrand.name = named;
+    const steady = captureSteadySinceLastTick() && !standby.active;
+    noteLiveFps(steady && !privacyAway());
+    updateUploadBudget(samples.filter(x => !x.sfu && !x.idle), steady);
     healStuckEncoders(samples);
     updateAutoFps(samples);
     await watchSfuSilence(samples);
@@ -2543,14 +2595,28 @@ function flushRelayUsage() {
   })).catch(() => { relayBytesPending += bytes; });
 }
 
+// Per link, where the last report left its counters: the bitrate it really sent over the minute against its
+// target, and the average QP (an encoder that overshoots its target gets frames left out by WebRTC)
+const reportedOut = new Map();
 async function reportQuality(samples, pipeline) {
   const health = await window.electronAPI.getAppHealth?.().catch(() => null);
-  const viewers = samples.map(({ id, targetBitrate, ageMs, ...rest }) => ({
-    ...rest,
-    kbps: Math.round(targetBitrate / 1000),
-    capKbps: Math.round((rest.sfu ? presetBitrate() : viewerBitrateCap(id)) / 1000),
-    excluded: isExcluded(id)
-  }));
+  const now = performance.now();
+  const viewers = samples.map(({ id, targetBitrate, ageMs, bytesSent, qpSum, ...rest }) => {
+    // Only the same link as last time: a rebuilt one (same viewer, or the media server's) starts over
+    const born = now - ageMs;
+    const before = reportedOut.get(id);
+    reportedOut.set(id, { born, bytes: bytesSent, qpSum, frames: rest.framesEncoded, at: now });
+    const fresh = before && Math.abs(born - before.born) < 5000 && bytesSent >= before.bytes && rest.framesEncoded > before.frames;
+    return {
+      ...rest,
+      kbps: Math.round(targetBitrate / 1000),
+      capKbps: Math.round((rest.sfu ? liveBitrate() : viewerBitrateCap(id)) / 1000),
+      sentKbps: fresh ? Math.round(8 * (bytesSent - before.bytes) / (now - before.at)) : null,
+      qp: fresh && qpSum != null && before.qpSum != null ? +((qpSum - before.qpSum) / (rest.framesEncoded - before.frames)).toFixed(1) : null,
+      excluded: isExcluded(id)
+    };
+  });
+  for (const id of reportedOut.keys()) if (!samples.some(s => s.id === id)) reportedOut.delete(id);
   const context = {
     viewers,
     pipeline,
@@ -2565,13 +2631,16 @@ async function reportQuality(samples, pipeline) {
     preset: `${quality.res}p${quality.fps}`,
     autoFps: autoFps.active,
     targetFps: effFps(),
+    // The frame rate the bitrate was set for (see liveFps), and whose encoder it was set for
+    bitsFps: Math.round(bitsFps()),
+    gpuBrand: gpuBrand.name,
     share: share.mode,
     budgetKbps: share.budget === Infinity ? null : Math.round(share.budget / 1000)
   };
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.8', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.9', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 
@@ -4022,6 +4091,10 @@ if (cam.enabled) loadCamDevices();
 // ======== Live extras on and off ========
 function startLiveExtras() {
   Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
+  // The capture was made before this: it gets the preset's fps too. A stream that ended on 30 fps used to
+  // hand the next one a worker kept at 30 while everything else said 60, for the whole stream (a week of
+  // streams to 2026-12-15: 107 of 240 minutes on one PC, 91 of 144 on another).
+  applyFps();
   loadPipe = { outFrames: pipe.outFrames, pacerDropped: pipe.pacerDropped, skipped: pipe.skipped, at: 0 };
   reactionCounts.clear();
   renderReactions();
@@ -4042,6 +4115,9 @@ function startLiveExtras() {
 }
 function stopLiveExtras() {
   stopCam();
+  // The next stream starts at the preset, and so does its capture (see startLiveExtras)
+  Object.assign(autoFps, { active: false, cap: 0, overTicks: 0 });
+  renderQualityControls();
   privacy.manual = false;
   syncForegroundWatch();
   applyHotkey();

@@ -325,6 +325,31 @@ app.whenReady().then(async () => {
       JSON.stringify(await evalApp(`peerConnections.get('${lowId}')?.getSenders().find(s => s.track?.kind === 'video')?.getParameters().encodings[0]`)));
     check('quem assiste recebe a saúde da transmissão', await until(v1, `(() => { const h = hostHealth.get(selectedId); return !!h && h.target === 30 && typeof h.fps === 'number'; })()`, 12000),
       JSON.stringify(await js(v1, `hostHealth.get(selectedId)`)));
+    // The minute's report says, per link, the bitrate that really went out and the average QP, plus the frame
+    // rate the bitrate is set for and whose encoder it is (an AMD encoder left frames out with nothing to see why)
+    const report = await evalApp(`(async () => {
+      const sent = [];
+      const realFetch = window.fetch;
+      window.fetch = (url, opts) => {
+        try { const b = JSON.parse(opts?.body || '{}'); if (b.source === 'host-stats') sent.push(b.context); } catch {}
+        return Promise.resolve(new Response('{}'));
+      };
+      try {
+        await reportQuality(await collectSenderStats(), pipelineRates());
+        await new Promise(r => setTimeout(r, 2500));
+        await reportQuality(await collectSenderStats(), pipelineRates());
+        await new Promise(r => setTimeout(r, 500));
+      } finally {
+        window.fetch = realFetch;
+      }
+      const last = sent[sent.length - 1];
+      const link = last?.viewers?.find(v => !v.sfu);
+      // The QP needs the encoder to give it (shown here, not required)
+      return { reports: sent.length, sentKbps: link?.sentKbps, kbps: link?.kbps, qp: link && 'qp' in link ? link.qp : 'faltou', bitsFps: last?.bitsFps,
+        gpuBrand: last && 'gpuBrand' in last ? last.gpuBrand : 'faltou' };
+    })()`);
+    check('relatório do minuto: bitrate que saiu de verdade e QP de cada link, fps do bitrate e a marca da placa',
+      report.reports >= 2 && report.sentKbps > 0 && report.qp !== 'faltou' && report.bitsFps > 0 && [null, 'amd', 'nvidia', 'intel'].includes(report.gpuBrand), JSON.stringify(report));
 
     // Quick pause: the "já volto" card replaces the picture, and comes off again
     await evalApp(`document.getElementById('btn-quick-pause').click(); true`);
@@ -535,18 +560,72 @@ app.whenReady().then(async () => {
       autoFps.retryAt = Date.now() - 1;
       tick();
       const up120 = !autoFps.active && effFps() === 120 && /até 120/.test(hint());
+      // The links' bitrate follows the frames really sent: a game at 35 on the 60 choice gets about the bits
+      // planned per frame (not 60's bitrate in 35 frames), more frames raise it at once, a small dip leaves it.
+      // An AMD encoder gets at most 0.075 bits per pixel (it leaves frames out above that).
+      quality.fps = 60;
+      Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
+      pipe.srcW = 1920; pipe.srcH = 1080;
+      const brand = gpuBrand.name;
+      gpuBrand.name = 'nvidia';
+      const mb = (b) => +(b / 1e6).toFixed(1);
+      const sendAt = (fps, steady = true) => { liveFps.outFrames = pipe.outFrames - fps * 2; liveFps.at = performance.now() - 2000; noteLiveFps(steady); return liveBitrate(); };
+      liveFps.value = 0;
+      const full = presetBitrate();
+      const at35 = sendAt(35);
+      const perFrame35 = +(at35 / 35 / (1920 * 1080)).toFixed(3);
+      const dip = sendAt(33);
+      // A still screen (no steady capture) sends a few frames and leaves the cap alone
+      const still = sendAt(2, false) === at35;
+      const up = sendAt(60);
+      gpuBrand.name = 'amd';
+      const amd = [presetBitrate(60), presetBitrate(30)].map(mb).join(' ');
+      quality.fps = 120;
+      const amd120 = mb(presetBitrate());
+      const bits = { full: mb(full), at35: mb(at35), perFrame35, dip: dip === at35, still, up: up === full, amd, amd120 };
+      gpuBrand.name = brand;
+      liveFps.value = 0;
+      pipe.srcW = size[0]; pipe.srcH = size[1];
       Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
       quality.res = prevRes; quality.fps = prevFps;
       applySenderLimits();
       renderQualityControls();
-      return { box, notYet, on, back, longer, ask, mbps120, to60, to30, up60, up120 };
+      return { box, notYet, on, back, longer, ask, mbps120, to60, to30, up60, up120, bits };
     })()`);
     check('qualidade cabe numa caixa 16:9 (ultrawide sai 1920x810)', perf.box === '1920x810 1920x1080 1728x1080 1280x720', perf.box);
     check('PC ocupado: cai para 30 fps depois de 10 s, volta a tentar 60 e, se apertar de novo, fica mais tempo em 30', perf.notYet && perf.on && perf.back && perf.longer, JSON.stringify(perf));
     check('120 fps: captura pedida a 240, ~17 Mbps em 1080p, e o PC ocupado desce um degrau por vez (60, 30) e sobe do mesmo jeito', perf.ask === '240 120' && perf.mbps120 === 17.4 && perf.to60 && perf.to30 && perf.up60 && perf.up120, JSON.stringify(perf));
+    const b = perf.bits;
+    check('bitrate pelos quadros que saem: jogo a 35 no 60 recebe o planejado por quadro, sobe na hora e não mexe por pouco',
+      b.full === 12.4 && b.at35 < b.full * 0.85 && b.perFrame35 <= 0.14 && b.dip && b.still && b.up, JSON.stringify(b));
+    check('placa AMD: no máximo 0,075 bit por pixel (1080p60 9,3 Mbps, 30 fps 4,7, 120 fps 17,4)', b.amd === '9.3 4.7' && b.amd120 === 17.4, JSON.stringify(b));
 
+    // A stream that ends on the automatic 30 fps leaves the next one at the choice's fps, its worker included.
+    // Up to 1.8.8 the worker made for the next stream kept 30 while everything else said 60, for the whole stream.
+    await evalApp(`quality.fps = 60; setAutoFps(30); true`);
     await evalApp(`pauseStreaming(); true`);
     check('parar: câmera e atalho desligados, cartões de volta à configuração', await untilApp(`!isStreaming && !cam.track && document.getElementById('cam-section').parentElement === panelSetup && document.getElementById('privacy-section').parentElement === panelSetup`, 5000));
+    const afterStop = await evalApp(`({ auto: autoFps.active, eff: effFps() })`);
+    const restart = await evalApp(`(async () => {
+      // As if the stop had kept it: the start itself must put the worker at the choice's fps
+      Object.assign(autoFps, { active: true, cap: 30 });
+      const realPost = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (m, ...rest) { if (m && m.quality) this.fsLastFps = m.quality.fps; return realPost.call(this, m, ...rest); };
+      try {
+        updateStartButton();
+        btnStart.click();
+        const t0 = Date.now();
+        while (!isStreaming && Date.now() - t0 < 15000) await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 500));
+        return { streaming: isStreaming, auto: autoFps.active, eff: effFps(), worker: currentWorker()?.fsLastFps ?? null };
+      } finally {
+        Worker.prototype.postMessage = realPost;
+      }
+    })()`);
+    check('transmissão que acabou em 30 automático: a próxima começa em 60, com o trabalhador de quadros junto',
+      !afterStop.auto && afterStop.eff === 60 && restart.streaming && !restart.auto && restart.eff === 60 && restart.worker === 60, JSON.stringify({ afterStop, restart }));
+    await evalApp(`pauseStreaming(); quality.fps = 30; renderQualityControls(); true`);
+    check('e para de novo', await untilApp(`!isStreaming`, 5000));
   } catch (err) {
     console.error(err);
     results.push(false);
