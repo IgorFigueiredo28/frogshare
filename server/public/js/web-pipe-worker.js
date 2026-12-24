@@ -18,13 +18,21 @@ let screenReader = null;
 const totals = { inFrames: 0, outFrames: 0, drawMs: 0, srcW: 0, srcH: 0, outW: 0, outH: 0 };
 let statsAt = 0;
 
-// Fits a 16:9 box whatever the shape: an ultrawide 2560x1080 goes as 1920x810, not 2560x1080
+// Fits a 16:9 box whatever the shape: an ultrawide 2560x1080 goes as 1920x810, not 2560x1080. Always even:
+// the GPU encoders refuse odd sizes (in the app a window 1906x1073 went out on OpenH264 on the CPU, measured
+// 2026-12-24; 1906x1072 went on the GPU). An odd side loses its last row or column (see drawFit).
 function targetSize(w, h) {
+  if (!w || !h) return { w: w || 1280, h: h || 720 };
   const box = BOX[quality.res];
-  if (!box || !w || !h) return { w: w || 1280, h: h || 720 };
-  const s = Math.min(1, box[0] / w, box[1] / h);
-  if (s >= 1) return { w, h };
+  const s = box ? Math.min(1, box[0] / w, box[1] / h) : 1;
+  if (s >= 1) return { w: Math.max(2, w - (w % 2)), h: Math.max(2, h - (h % 2)) };
   return { w: Math.max(2, Math.round(w * s / 2) * 2), h: Math.max(2, Math.round(h * s / 2) * 2) };
+}
+// The picture into w x h: scaled down, or as it is when only an odd row or column has to go
+function drawFit(src, w, h) {
+  const sw = src.displayWidth || src.width, sh = src.displayHeight || src.height;
+  if (sw - w <= 1 && sh - h <= 1) ctx.drawImage(src, 0, 0, w, h, 0, 0, w, h);
+  else ctx.drawImage(src, 0, 0, w, h);
 }
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number.isFinite(v) ? v : lo));
 
@@ -103,7 +111,7 @@ function render(src, ts) {
     drawCard(w, h);
     camRect = null;
   } else {
-    ctx.drawImage(src, 0, 0, w, h);
+    drawFit(src, w, h);
     drawCam(w, h);
   }
   const now = performance.now();

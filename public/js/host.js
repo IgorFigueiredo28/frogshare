@@ -867,11 +867,12 @@ try { Object.assign(quality, JSON.parse(localStorage.getItem(QUALITY_KEY)) || {}
 // ultrawide 2560x1080 whole at "1080p": 16.6 Mbps, more than an RX 590's encoder kept up with (it fell to
 // 640x270 on the CPU and looped). In the box it goes as 1920x810.
 const PRESET_BOX = { 720: [1280, 720], 1080: [1920, 1080] };
+// Always even, like the worker's (see its targetSize)
 function targetSize(w, h) {
+  if (!w || !h) return { w, h };
   const box = PRESET_BOX[quality.res];
-  if (!box || !w || !h) return { w, h };
-  const s = Math.min(1, box[0] / w, box[1] / h);
-  if (s >= 1) return { w, h };
+  const s = box ? Math.min(1, box[0] / w, box[1] / h) : 1;
+  if (s >= 1) return { w: Math.max(2, w - (w % 2)), h: Math.max(2, h - (h % 2)) };
   return { w: Math.round(w * s / 2) * 2, h: Math.round(h * s / 2) * 2 };
 }
 
@@ -1322,7 +1323,7 @@ function keepUnderCard(src, w, h) {
     underCtx = underCard.getContext('2d', { alpha: false });
   }
   if (underCard.width !== w || underCard.height !== h) { underCard.width = w; underCard.height = h; }
-  underCtx.drawImage(src, 0, 0, w, h);
+  drawFit(underCtx, src, w, h);
   underValid = true;
 }
 function repeatFrame() {
@@ -1346,15 +1347,23 @@ function copyFrame(frame) {
     copyCtx = copyCanvas.getContext('2d', { alpha: false });
     copyCtx.imageSmoothingQuality = 'high';
   }
-  copyCtx.drawImage(frame, 0, 0, w, h);
+  drawFit(copyCtx, frame, w, h);
   return new VideoFrame(copyCanvas, { timestamp: frame.timestamp });
 }
+// Always even: the GPU encoders refuse odd sizes, and a window 1906x1073 went out on OpenH264 on the CPU
+// (measured 2026-12-16; 1904x1072 went on the GPU). An odd side loses its last row or column (see drawFit).
 function targetSize(w, h) {
+  if (!w || !h) return { w, h };
   const box = PRESET_BOX[quality.res];
-  if (!box || !w || !h) return { w, h };
-  const s = Math.min(1, box[0] / w, box[1] / h);
-  if (s >= 1) return { w, h };
+  const s = box ? Math.min(1, box[0] / w, box[1] / h) : 1;
+  if (s >= 1) return { w: Math.max(2, w - (w % 2)), h: Math.max(2, h - (h % 2)) };
   return { w: Math.round(w * s / 2) * 2, h: Math.round(h * s / 2) * 2 };
+}
+// The picture into w x h: scaled down, or as it is when only an odd row or column has to go
+function drawFit(c, src, w, h) {
+  const sw = src.displayWidth || src.width, sh = src.displayHeight || src.height;
+  if (sw - w <= 1 && sh - h <= 1) c.drawImage(src, 0, 0, w, h, 0, 0, w, h);
+  else c.drawImage(src, 0, 0, w, h);
 }
 function stopCam() {
   if (camReader) { camReader.cancel().catch(() => {}); camReader = null; }
@@ -1429,7 +1438,7 @@ function render(src, ts, stats) {
     drawCard(ctx, w, h);
     camRect = null;
   } else {
-    ctx.drawImage(src, 0, 0, w, h);
+    drawFit(ctx, src, w, h);
     drawCam(ctx, w, h);
   }
   // Always later than the previous frame, whichever of the two drew it
@@ -2335,10 +2344,17 @@ function isExcluded(viewerId) {
 // (~0.5 GB an hour instead of up to ~5). Direct connections only; through the SFU everyone shares one copy.
 const lowViewers = new Set();
 const LOW_VIEWER_BPS = 1200000;
+// About 540 lines, on a size the GPU encoders take: WebRTC rounds each side of the picture / s, and an odd
+// side sends the link to OpenH264 on the CPU (1920x1032 at 1.911 gave 1005x540 and did, measured 2026-12-24)
 function lowScale(viewerId) {
   if (!lowViewers.has(viewerId)) return 1;
-  const h = pipe.outH || 1080;
-  return h > 540 ? +(h / 540).toFixed(3) : 1;
+  const h = pipe.outH || 1080, w = pipe.outW || Math.round(h * 16 / 9);
+  if (h <= 540) return 1;
+  for (let th = 540; th >= 360; th -= 2) {
+    const s = +(h / th).toFixed(3);
+    if (Math.round(w / s) % 2 === 0 && Math.round(h / s) % 2 === 0) return s;
+  }
+  return +(h / 540).toFixed(3);
 }
 const viewerFps = (viewerId) => (lowViewers.has(viewerId) ? Math.min(30, effFps()) : effFps());
 
@@ -2689,6 +2705,10 @@ async function reportQuality(samples, pipeline) {
     // The frame rate the bitrate was set for (see liveFps), and whose encoder it was set for
     bitsFps: Math.round(bitsFps()),
     gpuBrand: gpuBrand.name,
+    // Whether this PC was seen encoding on its GPU at all (see encoderHeal), and whether a new size gets a
+    // new GPU encoder (AMD, see main.js)
+    hwEncoder: encoderHeal.gpuSeen,
+    newEncoderPerSize: health?.newEncoderPerSize ?? null,
     share: share.mode,
     budgetKbps: share.budget === Infinity ? null : Math.round(share.budget / 1000)
   };

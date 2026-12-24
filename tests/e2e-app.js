@@ -551,6 +551,18 @@ app.whenReady().then(async () => {
       const prevRes = quality.res, prevFps = quality.fps;
       quality.res = '1080'; quality.fps = 60;
       const box = [targetSize(2560, 1080), targetSize(3840, 2160), targetSize(1920, 1200), targetSize(1280, 720)].map(x => x.w + 'x' + x.h).join(' ');
+      // Always even: the GPU encoders refuse odd sizes (a window 1906x1073 went out on OpenH264), and the data
+      // saver's copy, ~540 lines, has even sides too (WebRTC rounds each side of the picture / its scale)
+      const evenSizes = [targetSize(1906, 1073), targetSize(1867, 1080)].map(x => x.w + 'x' + x.h);
+      quality.res = 'native';
+      evenSizes.push(...[targetSize(2561, 1441)].map(x => x.w + 'x' + x.h));
+      quality.res = '1080';
+      const outSize = [pipe.outW, pipe.outH];
+      lowViewers.add('e2e-even');
+      const lowSizes = [[1920, 1032], [1898, 1014], [1920, 1048], [1920, 1080]].map(([w, h]) => { pipe.outW = w; pipe.outH = h; const s = lowScale('e2e-even'); return Math.round(w / s) + 'x' + Math.round(h / s); });
+      lowViewers.delete('e2e-even');
+      pipe.outW = outSize[0]; pipe.outH = outSize[1];
+      const even = evenSizes.join(' ') + ' | ' + lowSizes.join(' ');
       Object.assign(autoFps, { active: false, overTicks: 0, backoffMs: 3 * 60000, lastOffAt: 0 });
       const busy = [{ id: 'x', sfu: false, idle: false, ageMs: 60000, fps: 30, limit: 'none' }];
       // The pipeline made ~55 frames a second, the encoder sent 30
@@ -615,9 +627,11 @@ app.whenReady().then(async () => {
       quality.res = prevRes; quality.fps = prevFps;
       applySenderLimits();
       renderQualityControls();
-      return { box, notYet, on, back, longer, ask, mbps120, to60, to30, up60, up120, bits };
+      return { box, even, notYet, on, back, longer, ask, mbps120, to60, to30, up60, up120, bits };
     })()`);
     check('qualidade cabe numa caixa 16:9 (ultrawide sai 1920x810)', perf.box === '1920x810 1920x1080 1728x1080 1280x720', perf.box);
+    check('tamanhos sempre pares (a GPU recusa ímpar): janela 1906x1073 sai 1906x1072, e a cópia leve de 1920x1032 sai 990x532',
+      perf.even === '1906x1072 1866x1080 2560x1440 | 990x532 996x532 986x538 960x540', perf.even);
     check('PC ocupado: cai para 30 fps depois de 10 s, volta a tentar 60 e, se apertar de novo, fica mais tempo em 30', perf.notYet && perf.on && perf.back && perf.longer, JSON.stringify(perf));
     check('120 fps: captura pedida a 240, ~17 Mbps em 1080p, e o PC ocupado desce um degrau por vez (60, 30) e sobe do mesmo jeito', perf.ask === '240 120' && perf.mbps120 === 17.4 && perf.to60 && perf.to30 && perf.up60 && perf.up120, JSON.stringify(perf));
     const b = perf.bits;

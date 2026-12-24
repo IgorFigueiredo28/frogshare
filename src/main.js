@@ -147,12 +147,41 @@ ipcMain.handle('set-fast-capture', (event, { on, relaunch } = {}) => {
   return true;
 });
 
+// ======== GPU encoder: AMD and new frame sizes ========
+// WebRTC changes a link's frame size when it scales the picture down (a slow connection, a busy CPU) or back
+// up, and Chromium then resizes the GPU's H.264 encoder in place. AMD's encoder doesn't stay on the GPU
+// through that: in host-stats (2026-12-23/24) an RX 7600 went to OpenH264 on the CPU at every smaller size
+// (1422x756, 948x506, 708x378...) and back to its GPU only at its full size, 119 of its 652 link-minutes.
+// Chromium has a workaround, which its GPU bug list turns on for one AMD GPU only: a new encoder for every
+// new size. Measured with it (RTX 3060 Ti, 12 size changes, 2026-12-24): the link stayed on the GPU, each
+// change a ~0.23 s pause for whoever watches (in place: none). Chromium reads it only at startup, before
+// the GPU is known, so the GPU's maker is kept from the last launch.
+const ENCODER_PREFS = path.join(app.getPath('userData'), 'encoder.json');
+const encoderPrefs = (() => { try { return JSON.parse(fs.readFileSync(ENCODER_PREFS, 'utf8')) || {}; } catch { return {}; } })();
+// Development: FS_GPU_VENDOR=amd starts as if the last launch had seen an AMD GPU (the saved maker isn't touched)
+const lastGpuVendor = (isDev && process.env.FS_GPU_VENDOR) || encoderPrefs.vendor || null;
+const newEncoderPerSize = process.platform === 'win32' && lastGpuVendor === 'amd';
+if (newEncoderPerSize) app.commandLine.appendSwitch('disable_media_foundation_frame_size_change');
+const GPU_VENDORS = { 0x1002: 'amd', 0x10de: 'nvidia', 0x8086: 'intel' };
+function rememberGpuVendor(dev) {
+  if (typeof dev.vendorId !== 'number') return;
+  const vendor = GPU_VENDORS[dev.vendorId] || 'other';
+  if (vendor === encoderPrefs.vendor) return;
+  encoderPrefs.vendor = vendor;
+  try { fs.writeFileSync(ENCODER_PREFS, JSON.stringify(encoderPrefs)); } catch {}
+}
+
 // For host-stats: CPU of the app's processes by type (percent of one core since the last call) and,
 // once, the GPU model and driver. No personal data. Measured: getAppMetrics ~0.01 ms, basic GPU info 18 ms.
 let activeGpu = null;
 function getActiveGpu() {
   activeGpu = activeGpu || app.getGPUInfo('basic')
-    .then((info) => { const devices = info.gpuDevice || []; return devices.find(d => d.active) || devices[0] || {}; })
+    .then((info) => {
+      const devices = info.gpuDevice || [];
+      const dev = devices.find(d => d.active) || devices[0] || {};
+      rememberGpuVendor(dev);
+      return dev;
+    })
     .catch(() => ({}));
   return activeGpu;
 }
@@ -160,7 +189,7 @@ ipcMain.handle('get-app-health', async () => {
   const cpu = {};
   for (const m of app.getAppMetrics()) cpu[m.type] = +((cpu[m.type] || 0) + (m.cpu?.percentCPUUsage || 0)).toFixed(1);
   const dev = await getActiveGpu();
-  return { cpu, gpu: { model: dev.deviceString || null, driver: dev.driverVersion || null }, os: os.release() };
+  return { cpu, gpu: { model: dev.deviceString || null, driver: dev.driverVersion || null }, os: os.release(), newEncoderPerSize };
 });
 
 ipcMain.handle('take-group-invite', () => {

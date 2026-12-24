@@ -109,12 +109,13 @@
   const autoFps = { active: false, overTicks: 0, retryAt: 0, backoffMs: 3 * 60000, lastOffAt: 0 };
   const effFps = () => (autoFps.active ? Math.min(30, quality.fps) : quality.fps);
   const workerQuality = () => ({ ...quality, fps: effFps() });
-  // Fits a 16:9 box whatever the shape: an ultrawide 2560x1080 goes as 1920x810, not 2560x1080
+  // Fits a 16:9 box whatever the shape: an ultrawide 2560x1080 goes as 1920x810, not 2560x1080. Always even,
+  // like the worker's (see its targetSize)
   function targetSize(w, h) {
+    if (!w || !h) return { w, h };
     const box = BOX[quality.res];
-    if (!box || !w || !h) return { w, h };
-    const s = Math.min(1, box[0] / w, box[1] / h);
-    if (s >= 1) return { w, h };
+    const s = box ? Math.min(1, box[0] / w, box[1] / h) : 1;
+    if (s >= 1) return { w: Math.max(2, w - (w % 2)), h: Math.max(2, h - (h % 2)) };
     return { w: Math.round(w * s / 2) * 2, h: Math.round(h * s / 2) * 2 };
   }
   const pipeInfo = { inFrames: 0, outFrames: 0, srcW: 0, srcH: 0, outW: 0, outH: 0 };
@@ -278,14 +279,25 @@
   }
 
   // ======== Sending ========
+  // The data saver's copy: about 540 lines, on even sides. WebRTC rounds each side of the picture / s, and an
+  // odd side goes to OpenH264 on the CPU (in the app 1920x1032 at 1.911 gave 1005x540 and did, 2026-12-24)
+  function lowScale() {
+    const size = pipeInfo.outH ? { w: pipeInfo.outW, h: pipeInfo.outH } : targetSize(...sourceSize());
+    const h = size.h || 1080, w = size.w || Math.round(h * 16 / 9);
+    if (h <= 540) return 1;
+    for (let th = 540; th >= 360; th -= 2) {
+      const s = +(h / th).toFixed(3);
+      if (Math.round(w / s) % 2 === 0 && Math.round(h / s) % 2 === 0) return s;
+    }
+    return +(h / 540).toFixed(3);
+  }
   function senderParams(viewerId) {
     const isSfu = viewerId === 'sfu';
     const isLow = !isSfu && low.has(viewerId);
-    const h = outHeight();
     return {
       maxBitrate: isLow ? Math.min(LOW_BPS, presetBitrate()) : presetBitrate(),
       maxFramerate: isLow ? Math.min(30, effFps()) : effFps(),
-      scaleResolutionDownBy: isLow && h > 540 ? +(h / 540).toFixed(3) : 1,
+      scaleResolutionDownBy: isLow ? lowScale() : 1,
       active: isSfu || !watchOff.has(viewerId)
     };
   }
