@@ -26,7 +26,7 @@ function reportError(message, stack, context) {
         stack: stack ? String(stack).slice(0, 5000) : null,
         context: { ...(context || {}), capture: captureLabel() },
         room_id: roomId,
-        app_version: '1.8.10',
+        app_version: '1.8.11',
         user_agent: navigator.userAgent
       })
     }).catch(() => {});
@@ -2715,7 +2715,7 @@ async function reportQuality(samples, pipeline) {
   getSignalUrl().then(url => fetch(`${url}/api/errors`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.10', user_agent: navigator.userAgent })
+    body: JSON.stringify({ source: 'host-stats', level: 'info', message: 'quality', context, room_id: roomId, app_version: '1.8.11', user_agent: navigator.userAgent })
   })).catch(() => {});
 }
 

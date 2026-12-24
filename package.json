@@ -1,6 +1,6 @@
 {
   "name": "screen-share-app",
-  "version": "1.8.10",
+  "version": "1.8.11",
   "description": "Screen sharing with per-process audio capture",
   "main": "src/main.js",
   "scripts": {
