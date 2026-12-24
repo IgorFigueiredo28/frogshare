@@ -3,6 +3,7 @@
 // camera. Viewers are hidden, muted windows. Usage: npx electron tests/e2e-app.js [base url]
 const { app, BrowserWindow, screen } = require('electron');
 const { spawn, execSync, execFile } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const BASE = process.argv.find(a => /^https?:\/\//.test(a)) || 'http://127.0.0.1:3041';
 const REPO = path.resolve(__dirname, '..');
@@ -48,6 +49,21 @@ async function until(w, code, ms = 15000) {
   while (Date.now() < end) { try { if (await js(w, code)) return true; } catch {} await wait(250); }
   return false;
 }
+// The dev app, hidden, with its own profile (FROGSHARE_MULTI: instance-<pid>, deleted again by closeApp)
+function launchApp(extra = []) {
+  return spawn(ELECTRON, [REPO, '--hidden', `--remote-debugging-port=${PORT}`, '--use-fake-device-for-media-stream', ...extra], {
+    env: { ...process.env, SIGNAL_SERVER: BASE, FROGSHARE_MULTI: '1' }, stdio: 'ignore'
+  });
+}
+async function closeApp(child) {
+  if (!child) return;
+  try { execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: 'ignore' }); } catch {}
+  const profile = path.join(process.env.APPDATA, 'screen-share-app', `instance-${child.pid}`);
+  for (let i = 0; i < 10 && fs.existsSync(profile); i++) {
+    await wait(500);
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
+  }
+}
 function viewer(partition) {
   const w = new BrowserWindow({ show: false, width: 1280, height: 760, webPreferences: { offscreen: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required', partition } });
   w.webContents.setAudioMuted(true);
@@ -79,9 +95,7 @@ app.whenReady().then(async () => {
     source.showInactive();
     source.setPosition(minX - 2600, minY - 2000);
 
-    devApp = spawn(ELECTRON, [REPO, '--hidden', `--remote-debugging-port=${PORT}`, '--use-fake-device-for-media-stream'], {
-      env: { ...process.env, SIGNAL_SERVER: BASE, FROGSHARE_MULTI: '1' }, stdio: 'ignore'
-    });
+    devApp = launchApp();
     await connectApp();
     await wait(2000);
 
@@ -639,6 +653,60 @@ app.whenReady().then(async () => {
       b.full === 12.4 && b.at35 < b.full * 0.85 && b.perFrame35 <= 0.14 && b.dip && b.still && b.up, JSON.stringify(b));
     check('placa AMD: no máximo 0,075 bit por pixel (1080p60 9,3 Mbps, 30 fps 4,7, 120 fps 17,4)', b.amd === '9.3 4.7' && b.amd120 === 17.4, JSON.stringify(b));
 
+    // A PC with no GPU encoder (played out here: Chromium's answer, and no link seen on the GPU) starts at 720p and
+    // at most 60 fps, with the hint saying why, and the saved choice stays as it was. A PC with one keeps its
+    // choice, a link seen on the GPU after all brings the choice back, and a choice by hand stays.
+    const cpuPc = await evalApp(`(async () => {
+      const prev = { q: { ...quality }, seen: encoderHeal.gpuSeen, probed: encoderHeal.probed, cpu: { ...cpuEncoder }, saved: localStorage.getItem(QUALITY_KEY), choice: localStorage.getItem(CPU_CHOICE_KEY), brand: gpuBrand.name };
+      const hint = () => document.getElementById('quality-hint').textContent;
+      const shown = () => ['q-res', 'q-fps'].map(n => document.querySelector('input[name="' + n + '"]:checked')?.value).join('p');
+      const size = [pipe.srcW, pipe.srcH];
+      try {
+        gpuBrand.name = null;
+        localStorage.removeItem(CPU_CHOICE_KEY);
+        Object.assign(cpuEncoder, { active: false, saved: null, chosen: false });
+        Object.assign(quality, { res: '1080', fps: 120 });
+        localStorage.setItem(QUALITY_KEY, JSON.stringify(quality));
+        pipe.srcW = 2560; pipe.srcH = 1440;
+        Object.assign(encoderHeal, { probed: true, gpuSeen: true });
+        updateCpuPreset();
+        const gpuKeeps = quality.res + 'p' + quality.fps + (cpuEncoder.active ? ' leve' : '');
+        encoderHeal.gpuSeen = false;
+        updateCpuPreset();
+        const light = { preset: quality.res + 'p' + quality.fps, shown: shown(), hint: hint(), saved: localStorage.getItem(QUALITY_KEY), ask: captureFps(), worker: workerQuality().res + 'p' + workerQuality().fps,
+          size: (({ w, h }) => w + 'x' + h)(targetSize(2560, 1440)), mbps: +(presetBitrate() / 1e6).toFixed(1) };
+        healStuckEncoders([{ id: 'e2e-gpu', gpu: true, idle: false, ageMs: 1000, limit: 'none', enc: 'NVIDIA' }]);
+        encoderHeal.softTicks.delete('e2e-gpu');
+        const back = quality.res + 'p' + quality.fps + (cpuEncoder.active ? ' leve' : '');
+        // Without one again, then 1080p by hand: it goes with the 60 fps shown, stays when Chromium is asked again,
+        // and is remembered for the next launches
+        encoderHeal.gpuSeen = false;
+        updateCpuPreset();
+        const r = document.querySelector('input[name="q-res"][value="1080"]');
+        r.checked = true;
+        r.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise(res => setTimeout(res, 100));
+        updateCpuPreset();
+        const kept = { preset: quality.res + 'p' + quality.fps + (cpuEncoder.active ? ' leve' : ''), remembered: localStorage.getItem(CPU_CHOICE_KEY), saved: localStorage.getItem(QUALITY_KEY), hint: hint() };
+        return { gpuKeeps, light, back, kept };
+      } finally {
+        Object.assign(encoderHeal, { gpuSeen: prev.seen, probed: prev.probed });
+        Object.assign(cpuEncoder, prev.cpu);
+        Object.assign(quality, prev.q);
+        gpuBrand.name = prev.brand;
+        pipe.srcW = size[0]; pipe.srcH = size[1];
+        if (prev.saved === null) localStorage.removeItem(QUALITY_KEY); else localStorage.setItem(QUALITY_KEY, prev.saved);
+        if (prev.choice === null) localStorage.removeItem(CPU_CHOICE_KEY); else localStorage.setItem(CPU_CHOICE_KEY, prev.choice);
+        applyFps();
+      }
+    })()`);
+    const L = cpuPc.light, K = cpuPc.kept;
+    check('PC sem codificador na placa: começa em 720p 60 fps com o aviso, sem mudar a escolha guardada; com placa, nada muda',
+      cpuPc.gpuKeeps === '1080p120' && L.preset === '720p60' && L.shown === '720p60' && /720p e 60 fps/.test(L.hint) && /processador/.test(L.hint)
+        && L.saved === '{"res":"1080","fps":120}' && L.ask === 120 && L.worker === '720p60' && L.size === '1280x720' && L.mbps === 5.5, JSON.stringify(cpuPc));
+    check('PC sem codificador na placa: link visto na GPU devolve a escolha, e a escolhida à mão fica (e é lembrada)',
+      cpuPc.back === '1080p120' && K.preset === '1080p60' && K.remembered === '1' && K.saved === '{"res":"1080","fps":60}' && /processador/.test(K.hint) && /720p/.test(K.hint), JSON.stringify(cpuPc));
+
     // A stream that ends on the automatic 30 fps leaves the next one at the choice's fps, its worker included.
     // Up to 1.8.8 the worker made for the next stream kept 30 while everything else said 60, for the whole stream.
     await evalApp(`quality.fps = 60; setAutoFps(30); true`);
@@ -665,12 +733,69 @@ app.whenReady().then(async () => {
       !afterStop.auto && afterStop.eff === 60 && restart.streaming && !restart.auto && restart.eff === 60 && restart.worker === 60, JSON.stringify({ afterStop, restart }));
     await evalApp(`pauseStreaming(); quality.fps = 30; renderQualityControls(); true`);
     check('e para de novo', await untilApp(`!isStreaming`, 5000));
+
+    // A PC with no GPU encoder, for real: the app again, with Chromium's hardware encoding off. The choice saved
+    // before (1080p at 120 fps) goes out as 720p at 60 on OpenH264, with the hint saying why, and stays saved;
+    // 1080p picked by hand goes out at once and is still the choice at the next launch.
+    cdp.close();
+    await closeApp(devApp);
+    devApp = launchApp(['--disable-accelerated-video-encode']);
+    await connectApp();
+    await untilApp(`typeof quality !== 'undefined' && document.readyState === 'complete'`, 15000);
+    await evalApp(`localStorage.setItem('ss-quality', JSON.stringify({ res: '1080', fps: 120 })); setTimeout(() => location.reload(), 50); true`);
+    await wait(1500);
+    await untilApp(`typeof encoderHeal !== 'undefined' && encoderHeal.probed`, 15000);
+    const cpuStart = await evalApp(`({ preset: quality.res + 'p' + quality.fps, shown: ['q-res', 'q-fps'].map(n => document.querySelector('input[name="' + n + '"]:checked')?.value).join('p'),
+      hint: document.getElementById('quality-hint').textContent, saved: localStorage.getItem('ss-quality'), gpu: encoderHeal.gpuSeen })`);
+    await untilApp(`(async () => { await loadSources({ silent: true }); return [...document.querySelectorAll('#source-grid .source-item')].some(el => el.textContent.includes('FS-TEST-SOURCE')); })()`, 15000);
+    await evalApp(`(() => {
+      [...document.querySelectorAll('#source-grid .source-item')].find(el => el.textContent.includes('FS-TEST-SOURCE')).click();
+      const none = document.querySelector('input[name="audio-mode"][value="none"]'); none.checked = true; none.dispatchEvent(new Event('change', { bubbles: true }));
+      // Chromium names the encoder only while the page captures something (see keepEncoderStatsVisible): the
+      // fake camera, never sent
+      window.fsKeepCam = navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 180, frameRate: 5 } });
+      navigator.mediaDevices.getDisplayMedia = async () => {
+        const c = document.createElement('canvas'); c.width = 1920; c.height = 1080; const g = c.getContext('2d');
+        setInterval(() => { g.fillStyle = '#FF8800'; g.fillRect(0, 0, 1920, 1080); g.fillStyle = '#204060'; g.fillRect((Date.now() / 5) % 1800, 300, 120, 120); }, 33);
+        return c.captureStream(30);
+      };
+      updateStartButton(); btnStart.click();
+      return true;
+    })()`);
+    const cpuLive = await untilApp(`isStreaming && !!roomId`, 15000);
+    const v4 = viewer('a4-' + Date.now());
+    await v4.loadURL(`${BASE}/s/${await evalApp(`roomId`)}`);
+    // OpenH264 starts small and grows as the picture allows
+    const cpuSeen = await until(v4, `document.body.dataset.state === 'live' && remoteVideo.videoWidth === 1280 && remoteVideo.videoHeight === 720`, 25000);
+    const cpuSent = await evalApp(`(async () => {
+      let enc = null;
+      for (const pc of peerConnections.values()) (await pc.getStats()).forEach(r => { if (r.type === 'outbound-rtp' && r.kind === 'video') enc = r.encoderImplementation || enc; });
+      return { enc, out: pipe.outW + 'x' + pipe.outH, eff: effFps(), ask: captureFps() };
+    })()`);
+    cpuSent.viewer = await js(v4, `remoteVideo.videoWidth + 'x' + remoteVideo.videoHeight`);
+    check('PC sem codificador na placa, de verdade: o 1080p 120 guardado sai em 720p 60 no OpenH264, com o aviso, e continua guardado',
+      cpuStart.preset === '720p60' && cpuStart.shown === '720p60' && /processador/.test(cpuStart.hint) && cpuStart.saved === '{"res":"1080","fps":120}' && cpuStart.gpu === false
+        && cpuLive && cpuSeen && /openh264/i.test(cpuSent.enc || '') && cpuSent.out === '1280x720' && cpuSent.eff === 60 && cpuSent.ask === 120, JSON.stringify({ cpuStart, cpuLive, cpuSeen, cpuSent }));
+    await evalApp(`(() => { const r = document.querySelector('input[name="q-res"][value="1080"]'); r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    const cpuBigger = await untilApp(`pipe.outW === 1920 && pipe.outH === 1080`, 8000);
+    const cpuPicked = await evalApp(`({ preset: quality.res + 'p' + quality.fps, remembered: localStorage.getItem('ss-quality-cpu'), saved: localStorage.getItem('ss-quality') })`);
+    v4.destroy();
+    await evalApp(`pauseStreaming(); true`);
+    await untilApp(`!isStreaming`, 5000);
+    // The next launch: a fresh page reads what was kept
+    await evalApp(`setTimeout(() => location.reload(), 50); true`);
+    await wait(1500);
+    await untilApp(`typeof encoderHeal !== 'undefined' && encoderHeal.probed`, 15000);
+    const cpuNext = await evalApp(`({ preset: quality.res + 'p' + quality.fps, light: cpuEncoder.active, hint: document.getElementById('quality-hint').textContent })`);
+    check('PC sem codificador na placa: 1080p escolhido à mão sai na hora e continua na próxima vez que o app abre',
+      cpuBigger && cpuPicked.preset === '1080p60' && cpuPicked.remembered === '1' && cpuPicked.saved === '{"res":"1080","fps":60}'
+        && cpuNext.preset === '1080p60' && !cpuNext.light && /processador/.test(cpuNext.hint), JSON.stringify({ cpuBigger, cpuPicked, cpuNext }));
   } catch (err) {
     console.error(err);
     results.push(false);
   } finally {
     try { cdp?.close(); } catch {}
-    if (devApp) { try { execSync(`taskkill /PID ${devApp.pid} /T /F`, { stdio: 'ignore' }); } catch {} }
+    await closeApp(devApp);
     source?.destroy();
   }
   console.log(`\n${results.filter(Boolean).length} de ${results.length} passaram`);

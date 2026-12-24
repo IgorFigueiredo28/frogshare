@@ -957,6 +957,42 @@ function applyFps() {
   return asked;
 }
 
+// ======== A PC that encodes on the CPU ========
+// Some PCs have no GPU encoder Chromium will use, and every link goes out on OpenH264, on the CPU, at whatever
+// was chosen. In host-stats (2026-12-23/24) an Intel UHD PC sent 1080p120 that way to two viewers, 455 of its
+// 455 link-minutes: 23-24 ms of encoding per frame, one link held at 720p by the CPU, the other at 1080p.
+// Measured with Chromium's hardware encoding off (Ryzen 5 5600X, a game-like 2560x1440 canvas at 60 fps, two
+// viewers): 1080p120 sent 47-52 fps at 13-16 ms per frame, the links held at 720p by the CPU 51-84% of the
+// time, until it fell to 30 by itself (see "Load"); 720p60 sent 60 at 6-9 ms, with a third less CPU. On two of
+// its cores 34-38 fps against 59. With another program busy on the PC (the LoL client), 1080p120 on two cores
+// sent 17 fps at 47 ms per frame and each viewer was frozen 11-12 s out of 30, where 720p60 went to 30 with
+// 0-1 freeze. A 24 fps film: 13 ms per frame at 1080p, 6 at 720p.
+// So there a stream starts at 720p and at most 60 fps, and the hint says why. The saved choice isn't touched,
+// and a choice made by hand on such a PC is kept, now and on later launches (the hint then says what it costs).
+const CPU_PRESET = { res: '720', fps: 60 };
+const CPU_CHOICE_KEY = 'ss-quality-cpu';
+// active: the lighter preset is in force, standing in for `saved`; chosen: a preset was picked by hand here
+const cpuEncoder = { active: false, saved: null, chosen: false };
+try { cpuEncoder.chosen = localStorage.getItem(CPU_CHOICE_KEY) === '1'; } catch {}
+// Known once Chromium has said whether it encodes on the GPU here, or a link was seen on it (see encoderHeal)
+const cpuOnly = () => encoderHeal.probed && !encoderHeal.gpuSeen;
+const heavierThanCpuPreset = (q) => q.res !== CPU_PRESET.res || q.fps > CPU_PRESET.fps;
+function updateCpuPreset() {
+  const want = cpuOnly() && !cpuEncoder.chosen && heavierThanCpuPreset(cpuEncoder.saved || quality);
+  if (want === cpuEncoder.active) { renderQualityControls(); return; }
+  if (want) {
+    cpuEncoder.saved = { res: quality.res, fps: quality.fps };
+    Object.assign(quality, { res: CPU_PRESET.res, fps: Math.min(quality.fps, CPU_PRESET.fps) });
+  } else {
+    Object.assign(quality, cpuEncoder.saved);
+    cpuEncoder.saved = null;
+  }
+  cpuEncoder.active = want;
+  // A new preset starts over at its own fps, like one chosen by hand
+  Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000 });
+  applyFps();
+}
+
 const qualityHint = document.getElementById('quality-hint');
 const qualitySection = document.getElementById('quality-section');
 function renderQualityControls() {
@@ -965,15 +1001,27 @@ function renderQualityControls() {
   const mbps = (presetBitrate() / 1e6).toFixed(0);
   qualityHint.textContent = autoFps.active
     ? `Em ${effFps()} fps por enquanto: o PC está ocupado com o jogo e assim a imagem fica estável. Volta a ${quality.fps} sozinho.`
-    : quality.fps > 60
-      ? `até ~${mbps} Mbps de upload por pessoa. Sai com o fps do jogo, até 120.`
-      : `até ~${mbps} Mbps de upload por pessoa`;
+    : cpuEncoder.active
+      ? `Em ${CPU_PRESET.res}p e ${quality.fps} fps: neste PC quem comprime o vídeo é o processador, não a placa de vídeo, e acima disso a imagem trava. Se escolher outra qualidade, ela fica.`
+      : cpuOnly() && heavierThanCpuPreset(quality)
+        ? `até ~${mbps} Mbps de upload por pessoa. Neste PC quem comprime o vídeo é o processador: se a imagem travar, use ${CPU_PRESET.res}p e ${CPU_PRESET.fps} fps.`
+        : quality.fps > 60
+          ? `até ~${mbps} Mbps de upload por pessoa. Sai com o fps do jogo, até 120.`
+          : `até ~${mbps} Mbps de upload por pessoa`;
 }
 
 document.querySelectorAll('input[name="q-res"], input[name="q-fps"]').forEach(input => {
   input.addEventListener('change', async () => {
     if (input.name === 'q-res') quality.res = input.value;
     else quality.fps = Number(input.value);
+    // Picked by hand, from what was shown: the lighter preset is now only where this choice started, and on a PC
+    // that encodes on the CPU the choice stays from now on
+    cpuEncoder.active = false;
+    cpuEncoder.saved = null;
+    if (cpuOnly()) {
+      cpuEncoder.chosen = true;
+      try { localStorage.setItem(CPU_CHOICE_KEY, '1'); } catch {}
+    }
     try { localStorage.setItem(QUALITY_KEY, JSON.stringify(quality)); } catch {}
     // A choice made by hand starts over at the preset
     if (input.name === 'q-fps') Object.assign(autoFps, { active: false, cap: 0, overTicks: 0, backoffMs: 3 * 60000 });
@@ -2442,16 +2490,26 @@ function updateUploadBudget(samples, captureSteady) {
 // the software encoder (OpenH264) and keeps it there for good, even after things recover: viewers got
 // 320x180 at 7 fps until someone reconnected. While the GPU encoder works here, rebuild just that link
 // (the viewer swaps to the new one on its own). Not during the standby card, which is software on purpose.
-const encoderHeal = { gpuSeen: false, softTicks: new Map(), lastAt: new Map(), count: new Map() };
+// probed: Chromium has answered (below)
+const encoderHeal = { gpuSeen: false, probed: false, softTicks: new Map(), lastAt: new Map(), count: new Map() };
 // A link that was on OpenH264 from its very first frame was never rebuilt, since no link had been seen on
 // the GPU yet. Chromium says up front whether this PC encodes H264 on the GPU, asked for Main, the profile
 // the links prefer (see preferH264): baseline is on the CPU even with an NVIDIA (measured).
 navigator.mediaCapabilities?.encodingInfo?.({
   type: 'webrtc',
   video: { contentType: 'video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f', width: 1920, height: 1080, bitrate: 12e6, framerate: 60 }
-}).then((info) => { if (info.supported && info.powerEfficient) encoderHeal.gpuSeen = true; }).catch(() => {});
+}).then((info) => {
+  if (info.supported && info.powerEfficient) encoderHeal.gpuSeen = true;
+  encoderHeal.probed = true;
+  // No GPU encoder here: streams start lighter (see cpuEncoder)
+  updateCpuPreset();
+}).catch(() => {});
 function healStuckEncoders(samples) {
-  if (samples.some(s => s.gpu)) encoderHeal.gpuSeen = true;
+  if (!encoderHeal.gpuSeen && samples.some(s => s.gpu)) {
+    encoderHeal.gpuSeen = true;
+    // A GPU encoder after all: the choice comes back
+    updateCpuPreset();
+  }
   for (const s of samples) {
     // A link the network holds down would only fall back again on a new one
     // A plain baseline media server link may be on the CPU on purpose (see watchSfuSilence)
@@ -2709,6 +2767,10 @@ async function reportQuality(samples, pipeline) {
     // new GPU encoder (AMD, see main.js)
     hwEncoder: encoderHeal.gpuSeen,
     newEncoderPerSize: health?.newEncoderPerSize ?? null,
+    // Without one, the lighter preset in force and the choice it stands in for, and whether a preset was
+    // picked by hand there (see cpuEncoder)
+    cpuPreset: cpuEncoder.active ? `${cpuEncoder.saved.res}p${cpuEncoder.saved.fps}` : null,
+    cpuChoice: cpuEncoder.chosen,
     share: share.mode,
     budgetKbps: share.budget === Infinity ? null : Math.round(share.budget / 1000)
   };
