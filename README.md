@@ -2,7 +2,12 @@
 
 Transmita um jogo, uma janela ou a tela inteira **com o som de um app específico** (só o jogo, sem o Discord e sem as notificações) para os seus amigos, que assistem direto no navegador, sem instalar nada.
 
+<p align="center">
+  <a href="https://frogshare.onrender.com"><img src="docs/frogshare.gif" width="800" alt="A página do FrogShare: rolagem, troca para o tema escuro e a entrada numa sala com transmissão ao vivo"></a>
+</p>
+
 - **Site:** [frogshare.onrender.com](https://frogshare.onrender.com), de onde se baixa o app e onde os amigos assistem.
+- **Vídeo completo e estudo de caso:** [igorfigueiredo28.github.io/frogshare](https://igorfigueiredo28.github.io/frogshare), com a arquitetura e as decisões medidas.
 - **Host:** app para Windows (e macOS com Apple Silicon) que captura e transmite.
 - **Espectadores:** abrem o link da sala em qualquer navegador.
 
